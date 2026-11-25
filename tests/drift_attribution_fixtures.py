@@ -33,7 +33,7 @@ ALARM_ARN = f"arn:aws:cloudwatch:{REGION}:{ACCT}:alarm:{ALARM}"
 def cloudtrail(ago: float, name: str, source: str, params: dict, *, ua: str = BOTO3_UA,
                arn: str = SSO_ARN, console: bool = False, invoked_by: str = "",
                src_ip: str = "203.0.113.10", resources: list[str] | None = None,
-               ptype: str = "AssumedRole") -> dict:
+               ptype: str = "AssumedRole", resource_type: str = "") -> dict:
     """A LookupEvents record, the way boto3 returns it."""
     uid: dict = {"type": ptype, "arn": arn, "accountId": ACCT,
                  "sessionContext": {"sessionIssuer": {"type": "Role", "userName": arn.split("/")[1]
@@ -48,13 +48,26 @@ def cloudtrail(ago: float, name: str, source: str, params: dict, *, ua: str = BO
         detail["sessionCredentialFromConsole"] = "true"
     return {"EventId": f"e-{name}-{ago}", "EventName": name, "EventSource": source,
             "EventTime": fx.t(ago), "Username": arn.split("/")[-1],
-            "Resources": [{"ResourceName": r} for r in resources or []],
+            "Resources": [{"ResourceName": r, **({"ResourceType": resource_type} if resource_type else {})}
+                          for r in resources or []],
             "CloudTrailEvent": json.dumps(detail)}
 
 
-def _api_change(ago: float = 16, **kw) -> dict:
+# How CloudTrail can record the environment of UpdateFunctionConfiguration.
+# It treats Lambda environments as sensitive, so a real trail often keeps the
+# block redacted, empty or not at all instead of the values that were set.
+CT_ENV = {
+    "plain": {"environment": {"variables": BAD_ENV}},
+    "redacted": {"environment": {"variables": "HIDDEN_DUE_TO_SECURITY_REASONS"}},
+    "redacted_block": {"environment": "HIDDEN_DUE_TO_SECURITY_REASONS"},
+    "empty": {"environment": {}},
+    "absent": {},
+}
+
+
+def _api_change(ago: float = 16, env: str = "plain", **kw) -> dict:
     return cloudtrail(ago, "UpdateFunctionConfiguration20150331v2", "lambda.amazonaws.com",
-                      {"functionName": f"{P}-api", "environment": {"variables": BAD_ENV}}, **kw)
+                      {"functionName": f"{P}-api", **CT_ENV[env]}, **kw)
 
 
 def _symptom_metrics() -> dict:
@@ -63,7 +76,7 @@ def _symptom_metrics() -> dict:
                       w_inv=[(15, 0, 0.0)], rule_matched=[(15, 0, 0.0)], n_inv=[(15, 0, 0.0)])
 
 
-def aws_case(case: str) -> tuple[dict, dict]:
+def aws_case(case: str, env: str = "plain", name_clash: bool = False) -> tuple[dict, dict]:
     """(terraform state, RecordedLive data).
 
     d3            QUEUE_URL changed by hand with boto3 (state still has the good URL)
@@ -74,6 +87,10 @@ def aws_case(case: str) -> tuple[dict, dict]:
     s3            the alarm's threshold raised by hand; nothing is broken
     s3_symptom    alarm silenced by hand while the D3 fault is live
     alarm_actions alarm actions switched off by hand (DisableAlarmActions)
+
+    ``env`` picks how the trail records the Lambda environment (see CT_ENV).
+    ``name_clash``: the HTTP API is named like the api function (as in the live
+    complex app), and the trail names the function in Resources, with its type.
     """
     good_attrs = fx.tf_attrs()
     alarm_attrs = {"id": ALARM, "alarm_name": ALARM, "arn": ALARM_ARN,
@@ -102,7 +119,9 @@ def aws_case(case: str) -> tuple[dict, dict]:
               "cfn": {"ua": "cloudformation.amazonaws.com", "invoked_by": "cloudformation.amazonaws.com",
                       "src_ip": "cloudformation.amazonaws.com",
                       "arn": f"arn:aws:sts::{ACCT}:assumed-role/cdk-hnb659fds-cfn-exec-role-{ACCT}-{REGION}/AWSCloudFormation"}}[case]
-        audit.append(_api_change(**kw))
+        if name_clash:
+            kw.update(resources=[f"{P}-api"], resource_type="AWS::Lambda::Function")
+        audit.append(_api_change(env=env, **kw))
         if case == "cfn":
             # CloudFormation's own record holds the new value, so there is no drift.
             attrs = copy.deepcopy(good_attrs)
@@ -112,7 +131,8 @@ def aws_case(case: str) -> tuple[dict, dict]:
         attrs[("aws_lambda_function", "api")] = fx.tf_attrs(api_env=BAD_ENV)[("aws_lambda_function", "api")]
         configs["aws_lambda_function.api"] = fx.live_configs(api_env=BAD_ENV)["aws_lambda_function.api"]
         mets = _symptom_metrics()
-        audit.append(_api_change(ua=TF_AWS_UA))
+        audit.append(_api_change(env=env, ua=TF_AWS_UA, **(
+            {"resources": [f"{P}-api"], "resource_type": "AWS::Lambda::Function"} if name_clash else {})))
     if case in ("s3", "s3_symptom"):
         live_alarm["Threshold"] = 100.0
         put = {k[0].lower() + k[1:]: v for k, v in live_alarm.items()}
@@ -122,6 +142,10 @@ def aws_case(case: str) -> tuple[dict, dict]:
         audit.append(cloudtrail(12, "DisableAlarmActions", "monitoring.amazonaws.com",
                                 {"alarmNames": [ALARM]}, ua="AWS Internal", console=True,
                                 resources=[ALARM_ARN]))
+    if name_clash:
+        attrs = copy.deepcopy(attrs)
+        attrs[("aws_apigatewayv2_api", "http")]["name"] = f"{P}-api"
+        configs["aws_apigatewayv2_api.http"] = {"ApiId": fx.API_ID, "Name": f"{P}-api", "ProtocolType": "HTTP"}
     data = {"now": fx.t(0), "configs": configs, "events": fx.background_events(),
             "metrics": mets, "audit": {"aws": audit}}
     return fx.tf_state(attrs), data

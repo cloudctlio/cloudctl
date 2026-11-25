@@ -143,6 +143,13 @@ def normalize_cloudtrail(e: dict) -> dict:
     console = str(detail.get("sessionCredentialFromConsole", "")).lower() == "true"
     resources = [r.get("ResourceName", "") for r in e.get("Resources", []) or []]
     resources += [r.get("ARN", "") for r in detail.get("resources", []) or [] if isinstance(r, dict)]
+    # LookupEvents says what type each named resource is: a bare name that
+    # several resources share (a function and an HTTP API both called
+    # "orders-api") is then pinned to the right one.
+    types = {r.get("ResourceName", ""): r.get("ResourceType", "")
+             for r in e.get("Resources", []) or [] if r.get("ResourceName") and r.get("ResourceType")}
+    types.update({r["ARN"]: r.get("type", "") for r in detail.get("resources", []) or []
+                  if isinstance(r, dict) and r.get("ARN") and r.get("type")})
     return {
         "cloud": "aws",
         "time": iso(to_dt(e.get("EventTime") or detail.get("eventTime"))),
@@ -156,6 +163,7 @@ def normalize_cloudtrail(e: dict) -> dict:
         "invoked_by": str(uid.get("invokedBy") or ""),
         "console": console,
         "resources": [r for r in resources if r],
+        "resource_types": types,
         "params": detail.get("requestParameters") or {},
         "error_code": detail.get("errorCode", "") or "",
     }
@@ -514,8 +522,16 @@ def drift_attribution(observer: bool = False) -> Attribution:
 
 # ── Applying it to the checks' changes and drift ─────────────────────────────
 
-def _leaves(keys) -> set[str]:
-    return {str(k).split(".")[-1] for k in keys}
+# What audit logs write in place of a value they won't keep: CloudTrail's
+# HIDDEN_DUE_TO_SECURITY_REASONS for Lambda environments and other secrets,
+# masks like "****" or "<redacted>" from Azure and Google.
+_REDACTED = re.compile(r"^(hidden[_ ]due[_ ]to[_ ]security[_ ]reasons|\*+|<?redacted>?|"
+                       r"<?sensitive>?|<?hidden>?|<?masked>?|\[redacted\]|\(sensitive value\))$",
+                       re.IGNORECASE)
+
+
+def is_redacted(v: Any) -> bool:
+    return isinstance(v, str) and bool(_REDACTED.match(v.strip()))
 
 
 def _set_keys(params: Any) -> dict[str, Any]:
@@ -527,34 +543,56 @@ def _set_keys(params: Any) -> dict[str, Any]:
     return {k: v for k, v in flat.items() if "." in k or not k.endswith(_ID_SUFFIXES)}
 
 
+def _covers(set_path: str, field: str) -> bool:
+    """Does setting ``set_path`` account for drift on ``field``? Same path, one
+    inside the other (a call that set the whole ``environment.variables`` block,
+    or an audit log that kept only that block, redacted, covers
+    ``environment.variables.queueurl``), or the same leaf name (tools spell
+    the path to a field differently)."""
+    if set_path == field or field.startswith(set_path + ".") or set_path.startswith(field + "."):
+        return True
+    return set_path.split(".")[-1] == field.split(".")[-1]
+
+
+def covered(set_paths, fields) -> bool:
+    fields = list(fields)
+    return any(_covers(s, f) for s in set_paths for f in fields)
+
+
 def iac_match(change: Any, drift_by_key: dict[str, list], compared: set[str],
               latest: bool = False) -> bool | None:
     """Does live still equal the declared IaC on the fields this call set?
     False when a drift item on the same resource covers one of those fields
-    (or the resource is gone after a Delete); True when the resource was
-    compared and showed no drift; None when it wasn't compared.
+    (or the resource is gone after a Delete); True only when every resource
+    the call touched was compared and none has drift the call could have made;
+    None otherwise.
 
-    Some audit logs keep no request body (Azure's Activity Log, many Google
-    audit entries). Then a call that is the last write to a resource that
-    drifted is taken to have left it off the IaC: nothing after it changed
-    the resource, so live is what it wrote."""
+    Audit logs often don't keep what a call set: Azure's Activity Log and many
+    Google entries keep no request body, CloudTrail hides Lambda environments
+    and other secrets. When the record names nothing but the target (or only
+    redacted values), a call that is the last write to a drifted resource is
+    taken to have left it off the IaC: nothing after it changed the resource,
+    so live is what it wrote."""
     keys = [k for k in (change.resource_key or "").split(",") if k]
-    want = _leaves(_set_keys(change.params))
+    want = _set_keys(change.params)
+    known = [p for p, v in want.items() if not is_redacted(v)]
     verdict: bool | None = None
+    unsure = False
     for k in keys:
         items = drift_by_key.get(k) or []
         for d in items:
             if d.kind == "deleted" and str(change.event_name).lower().startswith("delete"):
                 return False
-            if want & _leaves(f["field"] for f in d.fields):
+            if covered(want, (f["field"] for f in d.fields)):
                 return False
-        if items and latest and not want and change.params in (None, {}, [], ""):
+        if items and latest and not known:
             return False
         if items:
-            continue            # drift here, but not on what this call set: can't tell
+            unsure = True       # drift here, not on what this call set: can't say it matches
+            continue
         if k in compared:
             verdict = True
-    return verdict
+    return None if unsure else verdict
 
 
 def apply_attribution(changes: list, drift: list, compared_keys: set[str] | list[str],
@@ -583,10 +621,10 @@ def apply_attribution(changes: list, drift: list, compared_keys: set[str] | list
             for k in c.resource_key.split(","):
                 by_key.setdefault(k, []).append(c)
     for d in drift:
-        fields = _leaves(f["field"] for f in d.fields)
+        fields = [f["field"] for f in d.fields]
         mine = by_key.get(d.resource_key, [])
         hits = [c for c in mine
-                if (fields & _leaves(_set_keys(c.params))) or
+                if covered(_set_keys(c.params), fields) or
                 (d.kind == "deleted" and str(c.event_name).lower().startswith("delete"))]
         # A call can change a field it doesn't name (DisableAlarmActions turns
         # ActionsEnabled off): failing a field match, the latest write to the

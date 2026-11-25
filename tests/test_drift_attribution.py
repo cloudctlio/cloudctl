@@ -20,14 +20,14 @@ import diff_first_fixtures as fx  # noqa: E402
 import drift_attribution_fixtures as dfx  # noqa: E402
 from cloudctl.debug.diff_first import apply_to_report, run_diff_first  # noqa: E402
 from cloudctl.debug.diff_first.attribution import (  # noqa: E402
-    arm_parent, attribute, caller_signal, is_write, normalize_azure_activity,
-    normalize_cloudtrail, normalize_gcp_audit, principal_hint,
+    arm_parent, attribute, caller_signal, iac_match, is_redacted, is_write,
+    normalize_azure_activity, normalize_cloudtrail, normalize_gcp_audit, principal_hint,
 )
 from cloudctl.debug.diff_first.live import NOT_FOUND, RecordedLive  # noqa: E402
 from cloudctl.debug.diff_first.live_clouds import (  # noqa: E402
     AzureLive, GcpLive, MultiCloudLive, _arm_shape, gcp_url,
 )
-from cloudctl.debug.diff_first.model import Resource  # noqa: E402
+from cloudctl.debug.diff_first.model import Change, DriftItem, Resource  # noqa: E402
 from cloudctl.debug.diff_first.normalize import (  # noqa: E402
     canonical_type, cloud_of_type, diff_configs, flatten, is_observer, loose_equal,
 )
@@ -76,6 +76,104 @@ def test_c2_same_change_through_terraform_is_iac_with_no_drift(tmp_path):
     causes = rep["explanation"]["causes"]
     assert causes and "deployed by Terraform" in causes[0]["summary"]
     assert causes[0]["evidence"]["fix_direction"] == "edit_iac"
+
+
+# CloudTrail keeps Lambda environments redacted, empty or not at all, so the
+# live D3 record doesn't show QUEUE_URL. The hand change must still come out as
+# not matching the IaC, and the Terraform one as matching it.
+# name_clash is the live complex app: its HTTP API is also called "<prefix>-api",
+# and the old code matched the call to both, then took the clean API as proof
+# that the hand change matched the IaC.
+@pytest.mark.parametrize("name_clash", [False, True])
+@pytest.mark.parametrize("env", ["redacted", "redacted_block", "empty", "absent"])
+def test_d3_hand_change_is_off_the_iac_when_the_trail_hides_the_environment(tmp_path, env, name_clash):
+    rep = _run(*dfx.aws_case("d3", env=env, name_clash=name_clash), tmp_path)
+    drift = _app_drift(rep)
+    assert drift and drift[0]["fields"][0]["field"].endswith("queueurl")
+    ch = _change(rep, "UpdateFunctionConfiguration")
+    assert ch["matches_iac"] is False, ch["route_evidence"]
+    assert (ch["route"], ch["route_how"], ch["route_confidence"]) == ("manual", "sdk", "high")
+    assert ch["fix_direction"] == "reapply_iac"
+    assert drift[0]["route"] == "manual" and drift[0]["fix_direction"] == "reapply_iac"
+
+
+@pytest.mark.parametrize("name_clash", [False, True])
+@pytest.mark.parametrize("env", ["plain", "redacted", "redacted_block", "empty", "absent"])
+def test_c2_terraform_change_still_matches_when_the_trail_hides_the_environment(tmp_path, env, name_clash):
+    rep = _run(*dfx.aws_case("c2", env=env, name_clash=name_clash), tmp_path)
+    assert _app_drift(rep) == []
+    ch = _change(rep, "UpdateFunctionConfiguration")
+    assert ch["matches_iac"] is True and ch["route"] == "iac" and ch["fix_direction"] == "edit_iac"
+
+
+@pytest.mark.parametrize("case", ["d3", "c2"])
+def test_a_lambda_call_is_matched_to_the_function_not_an_api_with_the_same_name(tmp_path, case):
+    rep = _run(*dfx.aws_case(case, name_clash=True), tmp_path)
+    assert _change(rep, "UpdateFunctionConfiguration")["resource_key"] == "aws_lambda_function.api"
+
+
+def test_match_resources_prefers_the_called_service_when_a_bare_name_is_shared():
+    from cloudctl.debug.diff_first.changes import match_resources
+    from cloudctl.debug.diff_first.resolve import Resolver
+    res = {"fn": Resource(key="fn", type="AWS::Lambda::Function", name="shop-api", physical_id="shop-api"),
+           "api": Resource(key="api", type="AWS::ApiGatewayV2::Api", name="shop-api", physical_id="a1b2")}
+    rs = Resolver(res)
+    raw = {"event_source": "lambda.amazonaws.com", "resources": ["shop-api"], "params": {}}
+    assert match_resources(raw, rs) == ["fn"]
+    typed = {"event_source": "", "resources": ["shop-api"],
+             "resource_types": {"shop-api": "AWS::ApiGatewayV2::Api"}, "params": {}}
+    assert match_resources(typed, rs) == ["api"]
+    # A service that owns none of them leaves the match alone.
+    other = {"event_source": "tagging.amazonaws.com", "resources": ["shop-api"], "params": {}}
+    assert match_resources(other, rs) == ["api", "fn"]
+
+
+def _ch(keys: str, params, event: str = "UpdateThing") -> Change:
+    c = Change(time="2026-11-20T21:00:00Z", event_name=event, event_source="", actor="", params=params)
+    c.resource_key = keys
+    return c
+
+
+def _drift(key: str, *fields: str) -> DriftItem:
+    return DriftItem(resource_key=key, resource_type="T", resource_name=key,
+                     fields=[{"field": f, "expected": "a", "live": "b"} for f in fields])
+
+
+def test_iac_match_is_never_true_while_a_touched_resource_has_unexplained_drift():
+    # The call resolved to two resources: one compared clean, the other drifted
+    # on a field the record doesn't show. A clean neighbour proves nothing.
+    c = _ch("fn.api,logs.api", {"functionName": "api", "description": "x"})
+    drift = {"fn.api": [_drift("fn.api", "environment.variables.queueurl")]}
+    assert iac_match(c, drift, {"fn.api", "logs.api"}) is None
+    # Every touched resource compared clean: matches.
+    assert iac_match(c, {}, {"fn.api", "logs.api"}) is True
+
+
+def test_iac_match_covers_drift_inside_a_block_the_call_set():
+    drift = {"r": [_drift("r", "environment.variables.queueurl")]}
+    whole_block = _ch("r", {"name": "r", "environment": {"variables": "HIDDEN_DUE_TO_SECURITY_REASONS"}})
+    assert iac_match(whole_block, drift, {"r"}) is False
+    # And the other way round: the call set one entry of a field that drifted as a whole.
+    assert iac_match(_ch("r", {"rules": {"mode": "a"}}), {"r": [_drift("r", "rules")]}, {"r"}) is False
+    # A sibling path is not covered.
+    other = _ch("r", {"timeout": 30})
+    assert iac_match(other, drift, {"r"}) is None
+
+
+def test_iac_match_last_write_with_only_identifiers_or_redactions_is_off_the_iac():
+    drift = {"r": [_drift("r", "settings.secret")]}
+    for params in ({"name": "r"}, {"name": "r", "token": "****"}, {}, None):
+        assert iac_match(_ch("r", params), drift, {"r"}, latest=True) is False, params
+        assert iac_match(_ch("r", params), drift, {"r"}, latest=False) is None, params
+
+
+@pytest.mark.parametrize("v,want", [
+    ("HIDDEN_DUE_TO_SECURITY_REASONS", True), ("hidden_due_to_security_reasons", True),
+    ("****", True), ("<redacted>", True), ("[REDACTED]", True), ("(sensitive value)", True),
+    ("https://sqs.us-east-1.amazonaws.com/1/q", False), ("", False), ("hidden-bucket", False), (3, False),
+])
+def test_is_redacted(v, want):
+    assert is_redacted(v) is want
 
 
 def test_d3_and_c2_have_the_same_principal_but_different_labels(tmp_path):

@@ -19,7 +19,7 @@ from typing import Any
 
 from cloudctl.debug.diff_first.model import Change, IncidentWindow, Resource, iso, to_dt
 from cloudctl.debug.diff_first.normalize import flatten, norm_key
-from cloudctl.debug.diff_first.resolve import Resolver
+from cloudctl.debug.diff_first.resolve import _SERVICE_ALIASES, Resolver, type_service
 
 _ID_SUFFIXES = ("name", "arn", "id", "url", "uuid", "identifier")
 
@@ -38,13 +38,30 @@ def _id_params(params: dict) -> list[tuple[str, Any]]:
     return out
 
 
+def _event_service(row: dict) -> str:
+    """The AWS service that handled the call (``lambda.amazonaws.com`` -> lambda)."""
+    src = str(row.get("event_source") or "").lower()
+    if not src.endswith(".amazonaws.com"):
+        return ""
+    svc = norm_key(src[: -len(".amazonaws.com")])
+    return _SERVICE_ALIASES.get(svc, svc)
+
+
 def match_resources(row: dict, rs: Resolver) -> list[str]:
     keys: set[str] = set()
+    types = row.get("resource_types") or {}
     for x in row.get("resources") or []:
         if x:
-            keys |= rs.resolve_str(str(x))
+            keys |= rs.resolve_str(str(x), types.get(x, ""))
     for k, v in _id_params(row.get("params") or {}):
         keys |= rs.resolve(v, None, k)
+    # A bare name can fit resources of several services. The change is to the
+    # one the called service owns (a Lambda call changes the function, not an
+    # HTTP API that happens to share its name), when one of them is.
+    svc = _event_service(row)
+    if svc and len(keys) > 1:
+        own = {k for k in keys if type_service(rs.resources[k].type) == svc}
+        keys = own or keys
     return sorted(keys)
 
 
