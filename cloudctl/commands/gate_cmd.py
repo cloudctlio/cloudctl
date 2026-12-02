@@ -168,7 +168,11 @@ _MODULES = {"rego": "regopy", "aws_native": "boto3", "azure_native": "azure.mgmt
 def _installed(name: str, binary: str = "") -> str:
     if name in _BINARIES:
         if binary:                                    # a configured path wins over PATH
-            return "yes" if os.path.isfile(binary) else f"no ({binary} not found)"
+            if os.path.isfile(binary):
+                return "yes"
+            if os.name == "nt" and binary.lower().endswith(".exe") and shutil.which(binary[:-4]):
+                return f"yes ({os.path.basename(shutil.which(binary[:-4]))}, no .exe)"
+            return f"no ({binary} not found)"
         return "yes" if shutil.which(_BINARIES[name]) else "no (binary not on PATH)"
     mod = _MODULES.get(name)
     if name == "rego" and shutil.which("opa"):

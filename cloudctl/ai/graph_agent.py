@@ -2151,16 +2151,31 @@ def _log_survey(profile: str | None, region: str, minutes: int) -> dict:
             for evt in events:
                 evt["_group"] = short
             raw_events.extend(events)
-            lines_here: list[str] = []
-            for evt in events[:20]:
-                msg = evt.get("event", "").strip()
-                if msg:
-                    ts = evt.get("time", "")
-                    lines_here.append(f"[{ts}] [{short}] {msg[:300]}")
-            if lines_here:
-                per_group.append(lines_here)
     except Exception as exc:  # noqa: BLE001
         err = f"{type(exc).__name__}: {exc}"[:300]
+    # The window (an hour by default) can hold an earlier problem that is
+    # already over: line shapes that stopped recurring are shown apart, as
+    # stopped, never mixed with what is happening now.
+    from cloudctl.debug.log_recency import split_stopped
+    current, stopped, _shapes = split_stopped(raw_events)
+
+    def _lines(evts: list[dict], short: str, n: int) -> list[str]:
+        # The fetcher returns lines oldest first: the newest n are the ones
+        # that say what the component is doing now.
+        out = []
+        for evt in sorted(evts, key=lambda e: str(e.get("time", "")))[-n:]:
+            msg = (evt.get("event", "") or "").strip()
+            if msg:
+                out.append(f"[{evt.get('time', '')}] [{short}] {msg[:300]}")
+        return out
+
+    stopped_lines: list[str] = []
+    for grp in grps:
+        short = grp.rsplit("/", 1)[-1]
+        here = _lines([e for e in current if e.get("_group") == short], short, 20)
+        if here:
+            per_group.append(here)
+        stopped_lines += _lines([e for e in stopped if e.get("_group") == short], short, 4)
     # Round-robin across groups so one noisy group can't starve the 80-line
     # window that feeds the model — every active service gets represented.
     events_out = _round_robin_merge(per_group)
@@ -2168,6 +2183,7 @@ def _log_survey(profile: str | None, region: str, minutes: int) -> dict:
     # can miss a flood entirely; template counts cannot.
     templates = [
         f"count={t['count']} :: {t['template'][:160]}"
+        + (f" [STOPPED: {t['stopped']}]" if t.get("stopped") else "")
         for t in _mine_log_templates(raw_events)
     ]
     # LOCALIZE pillar: from the SAME fetched events, determine which components
@@ -2176,14 +2192,14 @@ def _log_survey(profile: str | None, region: str, minutes: int) -> dict:
     # component instead of a quiet one that merely looks unusual.
     from cloudctl.debug.localize import localize_failures
     comp_logs: dict = {}
-    for evt in raw_events:
+    for evt in current:   # failing NOW: shapes that stopped are not
         g = evt.get("_group", "")
         m = (evt.get("event", "") or "").strip()
         if g and m:
             comp_logs.setdefault(g, []).append(m)
     failure_map = localize_failures(comp_logs)
     return {"events": events_out, "groups": grps, "templates": templates,
-            "error": err, "failure_map": failure_map}
+            "error": err, "failure_map": failure_map, "stopped": stopped_lines[:24]}
 
 
 def _recorded_log_survey(profile: str | None, region: str, minutes: int) -> dict:
@@ -2225,7 +2241,7 @@ def log_intelligence_node(state: GraphState) -> dict:
     survey_error = survey.get("error", "")
     failure_map = survey.get("failure_map", []) if isinstance(survey, dict) else []
 
-    if not all_events:
+    if not all_events and not survey.get("stopped"):
         # Explain the empty result — an unexplained {} hid the survey bug for runs.
         return {"log_insights": {
             "_error": survey_error or (
@@ -2234,8 +2250,9 @@ def log_intelligence_node(state: GraphState) -> dict:
             ),
         }, "failure_map": failure_map}
 
-    log_text = "\n".join(all_events[:80])
+    log_text = "\n".join(all_events[:80]) or "(none still recurring)"
     template_text = "\n".join(survey.get("templates", [])[:12])
+    stopped_text = "\n".join((survey.get("stopped") or [])[:24])
     bedrock = _make_bedrock(state["profile"], state["region"])
 
     def _converse_logintel():
@@ -2248,6 +2265,10 @@ def log_intelligence_node(state: GraphState) -> dict:
                 f"LINE-SHAPE FREQUENCIES (count per structural template, all "
                 f"fetched lines):\n{template_text or '(none)'}\n\n"
                 f"LOG LINES ({len(all_events)} total):\n{log_text}"
+                + (f"\n\nSTOPPED EARLIER (line shapes that recurred for a while and then "
+                   f"stopped while logging went on: an earlier problem that is over, not this "
+                   f"incident, unless they continue after the symptom began):\n{stopped_text}"
+                   if stopped_text else "")
             )}]}],
             inferenceConfig={"maxTokens": 800, "temperature": 0},
         )
@@ -4352,8 +4373,8 @@ def debug_incident_graph(
             intr = final_state["__interrupt__"]
             payload = intr[0].value if isinstance(intr, (list, tuple)) else getattr(intr, "value", {})
             question = (payload or {}).get("question", "Additional context?")
-            import sys as _sys
-            if _sys.stdin.isatty():
+            from cloudctl.terminal import stdin_is_interactive
+            if stdin_is_interactive():
                 print(f"\n[agent] {question}")
                 _asked = time.monotonic()
                 try:

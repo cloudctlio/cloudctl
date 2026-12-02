@@ -19,7 +19,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from cloudctl.debug.diff_first.attribution import FIX_TEXT, apply_attribution
-from cloudctl.debug.diff_first.changes import classify, iac_commits, to_changes
+from cloudctl.debug.diff_first.changes import (classify, iac_commits, mark_worked_after, to_changes,
+                                              value_changes)
 from cloudctl.debug.diff_first.drift import compute_drift
 from cloudctl.debug.diff_first.explain import build_candidates, explain_all, mark_may_be_over
 from cloudctl.debug.diff_first.flow import build_symptoms
@@ -183,6 +184,7 @@ def run_diff_first(live: Any, iac_root: str | None = None, account: str = "", re
     observer_keys = {k for k, r in resources.items() if is_observer(r.type)}
     classify(changes, window, {k: v for k, v in configs.items() if v is not NOT_FOUND}, in_line,
              observer_keys=observer_keys)
+    mark_worked_after(changes, series, period)
     # who made each change: by hand, by the IaC, or by other automation
     apply_attribution(changes, drift, compared_keys, expected.kind, rows)
     commits = iac_commits(iac_root, to_dt(window.start), to_dt(window.end))
@@ -213,6 +215,9 @@ def run_diff_first(live: Any, iac_root: str | None = None, account: str = "", re
                   "likely_reverts", "one_off_actions"):
         for c in expl[group]:
             c["match_names"] = match_names(c["resource_key"], resources)
+            params = (c.get("evidence") or {}).get("params")
+            if params and c.get("time"):
+                c["sets"] = value_changes(params, c["resource_key"], c["time"], changes)
     rep.explanation = expl
     for n in getattr(live, "notes", None) or []:
         if n not in rep.notes:
@@ -253,6 +258,10 @@ def match_names(resource_key: str, resources: dict) -> list[str]:
 
 # ── Text for the model ───────────────────────────────────────────────────────
 
+def _sets(c: dict) -> str:
+    return f"; it set {c['sets']}" if c.get("sets") else ""
+
+
 def prompt_text(d: dict, max_chars: int = 3500) -> str:
     if not d or d.get("error"):
         return ""
@@ -277,16 +286,16 @@ def prompt_text(d: dict, max_chars: int = 3500) -> str:
         else:
             lines.append(f"- Symptom {s['id']} ({s['kind']}): {s['detail']}")
     for c in ex.get("causes") or []:
-        lines.append(f"- CAUSE CANDIDATE {c['id']}: {c['summary']} -> explains {', '.join(c['explains'])}")
+        lines.append(f"- CAUSE CANDIDATE {c['id']}: {c['summary']}{_sets(c)} -> explains {', '.join(c['explains'])}")
         fix = (c.get("evidence") or {}).get("fix_direction")
         if fix in FIX_TEXT:
             lines.append(f"  Fix direction for {c['id']}: {FIX_TEXT[fix]}")
     for c in ex.get("alternatives") or []:
-        lines.append(f"- Also consistent {c['id']}: {c['summary']} -> {', '.join(c['explains'])}")
+        lines.append(f"- Also consistent {c['id']}: {c['summary']}{_sets(c)} -> {', '.join(c['explains'])}")
     for s in ex.get("unexplained_symptoms") or []:
         lines.append(f"- UNEXPLAINED {s['id']}: {s['detail']} (keep looking)")
     for c in ex.get("newer_than_metrics") or []:
-        lines.append(f"- NEWER THAN THE METRICS {c['id']}: {c['summary']} (its effect can't show "
+        lines.append(f"- NEWER THAN THE METRICS {c['id']}: {c['summary']}{_sets(c)} (its effect can't show "
                      "yet; check it directly)")
     for c in ex.get("unplaced_drift") or []:
         lines.append(f"- LIVE DIFFERS FROM DECLARED {c['id']}: {c['summary']} (on something that "
@@ -303,7 +312,7 @@ def prompt_text(d: dict, max_chars: int = 3500) -> str:
     for o in (d.get("observer_drift") or [])[:4]:
         lines.append(f"- MONITOR DRIFT (report it as a finding; it is never the cause): {_drift_text(o)}")
     dropped = [c for c in d.get("changes") or []
-               if c.get("status") in ("before_window", "superseded", "reverted", "restored")]
+               if c.get("status") in ("before_window", "superseded", "reverted", "restored", "worked_after")]
     not_causes = [f"- NOT a cause: {c['event_name']} on {c['resource_name']} at {c['time']}: {c['reason']}"
                   for c in dropped[-6:]]
     notes = [f"- Note: {n}" for n in (d.get("notes") or [])[:4]]
@@ -423,13 +432,23 @@ def apply_to_report(report: dict, d: dict | None) -> dict:
         "unexplained": [f"{s['id']}: {s['detail']}" for s in unexplained],
         "not_causes": [f"{c['event_name']} on {c['resource_name']} at {c['time']}: {c['reason']}"
                        for c in d.get("changes") or []
-                       if c.get("status") in ("before_window", "superseded", "reverted", "restored")][-5:],
+                       if c.get("status") in ("before_window", "superseded", "reverted", "restored", "worked_after")][-5:],
         "confidence": ex.get("confidence"),
         "ran": True,
     }
     leads = (ex.get("newer_than_metrics") or []) + (ex.get("unplaced_drift") or [])
     if leads:
         out["diff_first"]["unchecked_leads"] = [c["summary"] for c in leads]
+    # What each finding is in the IaC, so the fix step can tell which resource
+    # the diagnosis means and whether the IaC itself needs an edit.
+    found = []
+    for c in causes + (ex.get("alternatives") or []) + leads:
+        ev = c.get("evidence") or {}
+        found.append({"resource": c.get("resource_key", ""), "names": c.get("match_names") or [],
+                      "kind": c.get("kind", ""), "route": ev.get("route", ""),
+                      "fix_direction": ev.get("fix_direction", ""), "summary": c.get("summary", "")})
+    if found:
+        out["diff_first"]["found"] = found
     for group in ("likely_reverts", "one_off_actions"):
         if ex.get(group):
             out["diff_first"][group] = [c["summary"] for c in ex[group]]

@@ -103,6 +103,40 @@ def candidate_names(diagnosis: dict) -> list[str]:
     return sorted(out, key=first_mention)
 
 
+def diff_first_targets(diagnosis: dict) -> list[dict]:
+    """Resources the deterministic diff-first checks found changed or drifted
+    that the diagnosis itself names, the one its root cause names first first.
+    A diagnosis often names several resources (the failing one, the role it
+    runs as, a queue it reads); the one it names that also changed is the one
+    the fix is about."""
+    found = ((diagnosis.get("diff_first") or {}).get("found")) or []
+    rc = str(diagnosis.get("root_cause") or "").lower()
+    text = " ".join([rc] + [str(e) for e in diagnosis.get("evidence") or []]).lower()
+
+    def at(name: str, where: str) -> int:
+        n = name.lower()
+        if len(n) < 3:
+            return -1
+        m = re.search(r"(?<![a-z0-9_-])" + re.escape(n) + r"(?![a-z0-9_-])", where)
+        return m.start() if m else -1
+
+    out = []
+    for f in found:
+        addr = str(f.get("resource") or "")
+        if not addr or "," in addr:
+            continue
+        names = [addr] + [str(n) for n in f.get("names") or []]
+        in_rc = [p for p in (at(n, rc) for n in names) if p >= 0]
+        if in_rc or any(at(n, text) >= 0 for n in names):
+            out.append((min(in_rc) if in_rc else len(rc) + 1, f))
+    seen, res = set(), []
+    for _, f in sorted(out, key=lambda x: x[0]):
+        if f["resource"] not in seen:
+            seen.add(f["resource"])
+            res.append(f)
+    return res
+
+
 # ── 2. locate ─────────────────────────────────────────────────────────────────
 
 def _iter_files(root: Path, suffixes: tuple[str, ...]):
@@ -263,7 +297,7 @@ def _related_blocks(root: Path, b: dict, blocks: list[dict]) -> list[dict]:
         if addr in _refs(o["text"]) or oaddr in _refs(b["text"]):
             if len(o["text"]) > _MAX_RELATED_CHARS:
                 continue
-            out.append({"file": str(o["file"].relative_to(root)), "start": o["start"], "end": o["end"],
+            out.append({"file": o["file"].relative_to(root).as_posix(), "start": o["start"], "end": o["end"],
                         "text": o["text"], "address": oaddr})
         if len(out) >= _MAX_RELATED:
             break
@@ -290,7 +324,10 @@ def _locate_terraform(root: Path, names: list[str]) -> list[Located]:
                 continue
             addr = f'{b["a"]}.{b["b"]}'
             how, score = "", 0
-            if state_hits.get(addr):
+            if name == addr:
+                how, score = ("the diagnosis names it and the diff-first checks found it changed or "
+                              "drifted"), 6
+            elif state_hits.get(addr):
                 how, score = "terraform.tfstate maps it to this address", 5
             elif name in _depth1_literals(b["text"]) or \
                     name in _depth1_literals(_interpolate_vars(b["text"], variables)):
@@ -314,10 +351,10 @@ def _locate_terraform(root: Path, names: list[str]) -> list[Located]:
             for v in dict.fromkeys(re.findall(r"var\.([A-Za-z0-9_]+)", b["text"])):
                 vb = variables.get(v)
                 if vb:
-                    related.append({"file": str(vb["file"].relative_to(root)), "start": vb["start"],
+                    related.append({"file": vb["file"].relative_to(root).as_posix(), "start": vb["start"],
                                     "end": vb["end"], "text": vb["text"], "address": f"var.{v}"})
             related += _related_blocks(root, b, blocks)
-            found.append(Located("terraform", addr, str(b["file"].relative_to(root)), b["start"],
+            found.append(Located("terraform", addr, b["file"].relative_to(root).as_posix(), b["start"],
                                  b["end"], b["text"], name, how, score * 10 - rank, related))
     return found
 
@@ -362,7 +399,7 @@ def _locate_cdk_python(root: Path, names: list[str]) -> list[Located]:
                     continue
                 stmt = stmts.get(id(node), node)
                 s, e = stmt.lineno, stmt.end_lineno or stmt.lineno
-                found.append(Located("cdk", f'{cid.value} ({func})', str(p.relative_to(root)), s, e,
+                found.append(Located("cdk", f'{cid.value} ({func})', p.relative_to(root).as_posix(), s, e,
                                      "\n".join(lines[s - 1:e]), name, how, score * 10 - rank))
     return found
 
@@ -550,7 +587,7 @@ def _apply_edits(root: Path, loc: Located, edits: list[dict]) -> tuple[dict[str,
     problems: list[str] = []
     for e in edits:
         f, old, new = str(e.get("file", "")), e.get("old", ""), e.get("new", "")
-        f = f.lstrip("./")
+        f = f.replace("\\", "/").lstrip("./")      # shown paths are posix on every OS
         if f not in allowed:
             problems.append(f"edit to {f!r} rejected: not part of the located resource")
             continue
@@ -697,6 +734,8 @@ def suggest_fix(diagnosis: dict, iac_root: str, client=None, model_id: str | Non
     if not root.is_dir():
         return {"status": "error", "verified": False, "detail": f"{iac_root} is not a directory"}
     names = candidate_names(diagnosis)
+    targets = diff_first_targets(diagnosis)
+    names = [t["resource"] for t in targets if t["resource"] not in names] + names
     try:
         hits, kinds = locate(root, names, diagnosis)
     except Exception as exc:  # noqa: BLE001
@@ -717,6 +756,23 @@ def suggest_fix(diagnosis: dict, iac_root: str, client=None, model_id: str | Non
              "kind": loc.kind, "file": loc.file,
              "lines": f"{loc.start}-{loc.end}", "matched": loc.matched, "how": loc.how,
              "related": [r["address"] for r in loc.related]}
+    drifted = next((t for t in targets if t["resource"] == loc.address), None)
+    if drifted and drifted.get("fix_direction") == "reapply_iac" and "drift" in str(drifted.get("kind")):
+        # Live was changed outside the IaC and the IaC still declares the right
+        # value: the fix is to put live back, not to edit the code.
+        return {**found, "status": "no_edit", "reapply": True,
+                "detail": (f"{loc.address} was changed outside the IaC ({drifted.get('summary', '')}); "
+                           "the IaC already declares the intended value, so no code change is needed: "
+                           "re-apply the IaC to put live back"),
+                "remediation_steps": [
+                    f"Run `terraform plan` in {root.name} and confirm it shows {loc.address} going back "
+                    "to the declared value (the out-of-band change), and nothing unexpected.",
+                    f"Run `terraform apply` to restore {loc.address}.",
+                    "Find who made the change outside the IaC (CloudTrail) so it is not repeated.",
+                ] if loc.kind == "terraform" else [
+                    f"Redeploy the IaC to restore {loc.address} to its declared value.",
+                    "Find who made the change outside the IaC (CloudTrail) so it is not repeated.",
+                ]}
     try:
         if client is None:
             from cloudctl.ai.model_providers import make_model_client  # noqa: PLC0415

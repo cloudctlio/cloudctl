@@ -9,6 +9,7 @@ not the tools' own check content.
 import json
 import os
 import stat
+import sys
 
 import pytest
 
@@ -255,3 +256,57 @@ def test_scanner_env_keeps_windows_startup_vars_and_no_credentials(monkeypatch):
     assert "AWS_SECRET_ACCESS_KEY" not in env and "AZURE_CLIENT_SECRET" not in env
     monkeypatch.setattr(sc.os, "name", "posix")
     assert "SYSTEMROOT" not in sc.scanner_env() and "PYTHONUTF8" not in sc.scanner_env()
+
+
+# ── Windows: pip's checkov is a Python script + checkov.cmd, no .exe ──────────
+
+def _pip_style_checkov(tmp_path):
+    """The layout pip makes for checkov in a Windows venv's Scripts folder."""
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    script = scripts / "checkov"
+    script.write_text(f"#!{sys.executable}\nimport sys\nprint('3.4.6')\n")
+    script.chmod(0o755)
+    (scripts / "checkov.cmd").write_text("@echo OFF\r\nREM runs the first python.exe on PATH\r\n")
+    return scripts, script
+
+
+def test_python_script_runs_with_the_interpreter_in_its_first_line(tmp_path):
+    from cloudctl.gate.policy.scanners import python_script_launcher
+    scripts, script = _pip_style_checkov(tmp_path)
+    assert python_script_launcher(str(script)) == [sys.executable, str(script)]
+    assert python_script_launcher(str(scripts / "checkov.cmd")) == [sys.executable, str(script)]
+    real = tmp_path / "trivy"
+    real.write_bytes(b"\x7fELF binary")
+    assert python_script_launcher(str(real)) is None
+    sh = tmp_path / "kyverno"
+    sh.write_text("#!/bin/sh\necho hi\n")
+    assert python_script_launcher(str(sh)) is None
+
+
+def test_python_script_falls_back_to_the_python_beside_it(tmp_path):
+    from cloudctl.gate.policy.scanners import python_script_launcher
+    scripts, script = _pip_style_checkov(tmp_path)
+    script.write_text("#!C:\\gone\\venv\\Scripts\\python.exe\nprint('x')\n")
+    (scripts / "python.exe").write_text("")
+    assert python_script_launcher(str(script)) == [str(scripts / "python.exe"), str(script)]
+
+
+def test_windows_checkov_runs_without_an_exe(tmp_path, monkeypatch):
+    """A config naming checkov.exe (or the script) works where pip made no .exe."""
+    from cloudctl.gate.policy import scanners
+    monkeypatch.setattr(scanners, "_WINDOWS", True)
+    scripts, script = _pip_style_checkov(tmp_path)
+    for binary in (str(scripts / "checkov.exe"), str(script)):
+        eng = CheckovEngine.from_params({"version": "3.4.6", "binary": binary})
+        assert eng.command() == [sys.executable, str(script)]     # --version check ran and matched
+
+
+def test_a_program_that_cannot_start_fails_closed(tmp_path):
+    bad = tmp_path / "checkov"
+    bad.write_text("")
+    bad.chmod(0o755)
+    # POSIX finds it and can't exec it; Windows doesn't count an extensionless
+    # file as a program at all. Either way the gate rejects, never crashes.
+    with pytest.raises(EngineError, match="checkov --version|not installed"):
+        CheckovEngine.from_params({"version": "3.4.6", "binary": str(bad)}).command()

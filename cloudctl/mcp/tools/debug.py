@@ -906,38 +906,42 @@ def list_resources(
     return json.dumps(out, separators=(",", ":"))
 
 
-_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-# hex-looking ids ≥6 chars: require at least one letter so plain words and
-# numbers are untouched but short trace ids / shas ("deadbeef", "0000000a")
-# still normalize into the same template
-_HEX_RE  = re.compile(r"\b(?=[0-9a-f]*[a-f])[0-9a-f]{6,}\b")
-_NUM_RE  = re.compile(r"\b\d+(?:\.\d+)?\b")
-
-
-def _mine_log_templates(events: list[dict], top: int = 12) -> list[dict]:
+def _mine_log_templates(events: list[dict], top: int = 12, now=None) -> list[dict]:
     """Cluster log lines into structural templates and count occurrences.
 
     Purely mechanical: variable parts (uuids, hex ids, numbers) are replaced
     with placeholders so identical line SHAPES group together. Frequency is
     the signal — one template appearing thousands of times while others appear
-    a handful is a fact the raw line sample can miss entirely. No thresholds,
-    no interpretation: counts only, the model does the reasoning.
+    a handful is a fact the raw line sample can miss entirely. Each template
+    also says when it was last seen and, when it has stopped recurring
+    (cloudctl.debug.log_recency), why: an hour-long window can hold an earlier
+    problem that is already over, and its count alone reads as current.
     """
     from collections import Counter
+
+    from cloudctl.debug.log_recency import line_shapes, stopped_templates, template_of
     counts: Counter = Counter()
     example: dict[str, str] = {}
     for evt in events:
         msg = str(evt.get("event", ""))[:400]
-        t = _UUID_RE.sub("<v>", msg)
-        t = _HEX_RE.sub("<v>", t)
-        t = _NUM_RE.sub("<v>", t)
-        t = t[:200]
+        t = template_of(msg)
         counts[t] += 1
         example.setdefault(t, msg[:200])
-    return [
-        {"template": t, "count": c, "example": example[t]}
-        for t, c in counts.most_common(top)
-    ]
+    shapes = line_shapes(events, now)
+    stopped = stopped_templates(shapes)
+    last: dict[str, str] = {}
+    for (_, t), sh in shapes.items():
+        iso_last = sh["last"].strftime("%Y-%m-%dT%H:%M:%SZ")
+        last[t] = max(last.get(t, iso_last), iso_last)
+    out = []
+    for t, c in counts.most_common(top):
+        row = {"template": t, "count": c, "example": example[t]}
+        if t in last:
+            row["last_seen"] = last[t]
+        if t in stopped:
+            row["stopped"] = stopped[t]
+        out.append(row)
+    return out
 
 
 def _parse_log_events(events: list[dict]) -> dict:
@@ -962,6 +966,29 @@ def _parse_log_events(events: list[dict]) -> dict:
         if kv:
             parsed.append(kv)
     return {"parsed_count": len(parsed), "sample": parsed[:10]} if parsed else {}
+
+
+def _now_utc():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def _recency(logs: list[dict]) -> dict:
+    """When the newest line is, and a note when some line shapes stopped
+    recurring, so lines from an earlier, finished problem don't read as now."""
+    from cloudctl.debug.log_recency import split_stopped
+    if not logs:
+        return {}
+    newest = max((str(e.get("time") or "") for e in logs), default="")
+    out: dict = {"newest_line": newest} if newest else {}
+    _, old, _ = split_stopped(logs, now=_now_utc())
+    if old:
+        out["stopped_lines"] = len(old)
+        out["recency_note"] = (f"{len(old)} of {len(logs)} lines are shapes that stopped recurring "
+                               "(see log_templates[].stopped): they come from earlier in the window, "
+                               "not from now; don't treat them as the current failure unless they "
+                               "continue after the symptom began")
+    return out
 
 
 @recordable("tail_logs")
@@ -1082,7 +1109,8 @@ def tail_logs(
         "log_groups_found": list(dict.fromkeys(discovered)),
         # Frequency view over ALL fetched lines (not just the shown sample) —
         # a template's count is a fact the line sample can miss.
-        "log_templates":    _mine_log_templates(logs),
+        "log_templates":    _mine_log_templates(logs, now=_now_utc()),
+        **_recency(logs),
         "events":           _serialise(logs[:max_events]),
         **({"partial": f"stopped trying more log groups after {_soft:.0f}s"}
            if _out_of_time() else {}),

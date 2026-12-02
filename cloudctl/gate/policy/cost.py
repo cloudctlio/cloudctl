@@ -53,9 +53,9 @@ class InfracostEnricher(CliScanner):
                  "INFRACOST_SKIP_UPDATE_CHECK": "true"}
         if self.pricing_api_endpoint:
             extra["INFRACOST_PRICING_API_ENDPOINT"] = str(self.pricing_api_endpoint)
-        exe = self.binary_path()
+        cmd = self.command()
         plan_json = Path(ctx.plan.artifacts["terraform_plan_json"])
-        p = run_scanner([exe, "breakdown", "--path", str(plan_json), "--format", "json", "--no-color",
+        p = run_scanner([*cmd, "breakdown", "--path", str(plan_json), "--format", "json", "--no-color",
                          *self.extra_args],
                         what="infracost breakdown", timeout=self.timeout, env=scanner_env(extra))
         ctx.facts["cost"] = parse_infracost(_load_json(p.stdout, "infracost"))

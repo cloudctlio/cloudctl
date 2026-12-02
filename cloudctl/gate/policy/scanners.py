@@ -72,10 +72,49 @@ def run_scanner(argv: Sequence[str], *, what: str, timeout: int, ok_codes: Itera
         raise EngineError(f"{what}: binary not found ({e})") from e
     except subprocess.TimeoutExpired as e:
         raise EngineError(f"{what} timed out after {timeout}s") from e
+    except OSError as e:  # e.g. WinError 193: the file is not a Windows program
+        raise EngineError(f"{what}: could not start ({e})") from e
     if p.returncode not in set(ok_codes):
         tail = (p.stderr or p.stdout or "").strip()[-1500:]
         raise EngineError(f"{what} exited {p.returncode}: {tail}")
     return p
+
+
+_WINDOWS = os.name == "nt"
+
+
+def python_script_launcher(path: str) -> Optional[list[str]]:
+    """How to run a pip-installed Python script without its Windows wrapper.
+
+    pip installs some Python CLIs (checkov above all) as an extensionless script
+    plus a ``.cmd`` wrapper, with no ``.exe``. The ``.cmd`` runs whichever
+    ``python.exe`` is first on PATH, not the virtualenv that holds the scanner,
+    so it fails (or runs the wrong install) unless that venv is activated.
+    Run the script with the interpreter pip wrote into its first line instead,
+    or the ``python.exe`` beside it. Returns None when ``path`` is not such a
+    script (a real binary, a non-Python script)."""
+    p = Path(path)
+    script = p.with_suffix("") if p.suffix.lower() in (".cmd", ".bat") else p
+    if script.suffix or not script.is_file():
+        return None
+    try:
+        with open(script, "rb") as fh:
+            first = fh.readline(4096).decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not first.startswith("#!") or "python" not in first.lower():
+        return None
+    cmd = first[2:].strip()
+    candidates = []
+    if cmd.startswith('"') and '"' in cmd[1:]:
+        candidates.append(cmd[1:cmd.index('"', 1)])
+    else:
+        candidates += [cmd, cmd.split()[0] if cmd.split() else ""]
+    candidates += [str(script.parent / "python.exe"), str(script.parent / "python")]
+    for c in candidates:
+        if c and Path(c).name.lower().startswith("python") and Path(c).is_file():
+            return [c, str(script)]
+    return None
 
 
 @dataclass
@@ -93,26 +132,43 @@ class CliScanner:
     version_args: tuple[str, ...] = ("--version",)
 
     def _bin(self) -> str:
-        path = shutil.which(self.binary or self.default_binary)
+        name = self.binary or self.default_binary
+        path = shutil.which(name)
+        if not path and _WINDOWS and name.lower().endswith(".exe"):
+            # A configured ``checkov.exe`` that pip never made: it installs
+            # ``checkov`` + ``checkov.cmd`` on Windows. Same program, so use it.
+            path = shutil.which(name[:-4])
         if not path:
-            raise EngineError(f"{self.name}: `{self.binary or self.default_binary}` is not installed or "
+            raise EngineError(f"{self.name}: `{name}` is not installed or "
                               "not on PATH (the engine is enabled, so the gate fails closed)")
         return path
 
-    def _check_version(self, path: str) -> None:
+    def _command_for(self, path: str) -> list[str]:
+        if _WINDOWS:
+            launcher = python_script_launcher(path)
+            if launcher:
+                return launcher
+        return [path]
+
+    def _check_version(self, cmd: Sequence[str]) -> None:
         if self._checked:
             return
         if self.version:
-            p = run_scanner([path, *self.version_args], what=f"{self.name} --version", timeout=60)
+            p = run_scanner([*cmd, *self.version_args], what=f"{self.name} --version", timeout=60)
             found = (p.stdout + p.stderr).strip()
             if not tool_version_matches(found, self.version):
                 raise EngineError(f"{self.name}: version mismatch — pinned {self.version}, found {found[:200]!r}")
         self._checked = True
 
+    def command(self) -> list[str]:
+        """The argv prefix that runs this scanner (one element, except for a
+        Python script on Windows: interpreter + script)."""
+        cmd = self._command_for(self._bin())
+        self._check_version(cmd)
+        return cmd
+
     def binary_path(self) -> str:
-        path = self._bin()
-        self._check_version(path)
-        return path
+        return self.command()[-1]
 
 
 def _common(params: Mapping[str, Any]) -> dict[str, Any]:
@@ -200,10 +256,10 @@ class TrivyEngine(CliScanner):
         return ctx.plan.platform in self.PLATFORMS and bool(self.targets(ctx))
 
     def evaluate(self, ctx: PolicyContext) -> list[Finding]:
-        exe = self.binary_path()
+        cmd = self.command()
         out: list[Finding] = []
         for target in self.targets(ctx):
-            argv = [exe, "config", "--format", "json", "--quiet", "--exit-code", "0"]
+            argv = [*cmd, "config", "--format", "json", "--quiet", "--exit-code", "0"]
             if self.skip_check_update:
                 argv.append("--skip-check-update")
             if self.checks_bundle_repository:
@@ -295,10 +351,10 @@ class CheckovEngine(CliScanner):
         return ctx.plan.platform in self.PLATFORMS and bool(self.jobs(ctx))
 
     def evaluate(self, ctx: PolicyContext) -> list[Finding]:
-        exe = self.binary_path()
+        cmd = self.command()
         out: list[Finding] = []
         for framework, flag, path in self.jobs(ctx):
-            argv = [exe, flag, str(path), "--framework", framework, "-o", "json", "--quiet",
+            argv = [*cmd, flag, str(path), "--framework", framework, "-o", "json", "--quiet",
                     "--compact", "--soft-fail"]
             if self.offline:
                 argv.append("--skip-download")
@@ -368,13 +424,13 @@ class CfnGuardEngine(CliScanner):
         return ctx.plan.platform in ("cloudformation", "cdk") and bool(_templates(ctx))
 
     def evaluate(self, ctx: PolicyContext) -> list[Finding]:
-        exe = self.binary_path()
+        cmd = self.command()
         assert self.rules is not None  # noqa: S101 — set by from_params
         if not self.rules.exists():
             raise EngineError(f"cfn_guard: rules path {self.rules} does not exist")
         out: list[Finding] = []
         for t in _templates(ctx):
-            argv = [exe, "validate", "--data", str(t), "--rules", str(self.rules),
+            argv = [*cmd, "validate", "--data", str(t), "--rules", str(self.rules),
                     "--output-format", "json", "--show-summary", "none", *self.extra_args]
             # 0 = compliant, 19 = non-compliant; anything else is an error
             p = run_scanner(argv, what="cfn-guard validate", timeout=self.timeout, ok_codes=(0, 19))
@@ -472,12 +528,12 @@ class KyvernoEngine(CliScanner):
         return ctx.plan.platform == "kubernetes" and _art(ctx, "k8s_manifests") is not None
 
     def evaluate(self, ctx: PolicyContext) -> list[Finding]:
-        exe = self.binary_path()
+        cmd = self.command()
         assert self.policies is not None  # noqa: S101 — set by from_params
         if not self.policies.exists():
             raise EngineError(f"kyverno: policies path {self.policies} does not exist")
         manifests = _art(ctx, "k8s_manifests")
-        argv = [exe, "apply", str(self.policies), "--resource", str(manifests), "--policy-report",
+        argv = [*cmd, "apply", str(self.policies), "--resource", str(manifests), "--policy-report",
                 "--output-format", "json", *self.extra_args]
         # kyverno exits non-zero when policies fail; the report decides, and
         # unreadable output still fails closed in parse_kyverno.

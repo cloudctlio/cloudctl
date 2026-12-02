@@ -115,6 +115,11 @@ def build(last="s5", deploy_ago=60, inj_ago=2.5, run3=False, busy_api=False):
         ev(D, "CreateFunction20150331", lam, {"functionName": f"{P}-notifier", "timeout": 10}),
         ev(D - 0.5, "CreateEventSourceMapping20150331", lam, {"functionName": f"{P}-worker", "eventSourceArn": fx.arn("sqs", f"{P}-orders"), "batchSize": 1, "enabled": True}),
         ev(D - 0.5, "PutRule", "events.amazonaws.com", {"name": f"{P}-order-processed", "eventBusName": f"{P}-bus", "eventPattern": PATTERN_OK}),
+        # API Gateway may invoke the api function. Set once at deploy and never again,
+        # so nothing later supersedes it (live run of Dec 2 named it as the cause).
+        ev(D - 0.6, "AddPermission20150331v2", lam, {"functionName": f"{P}-api", "statementId": "AllowAPIGatewayInvoke",
+                                                     "action": "lambda:InvokeFunction", "principal": "apigateway.amazonaws.com",
+                                                     "sourceArn": f"arn:aws:execute-api:{REGION}:{ACCT}:{API_ID}/*/*"}),
         # s1
         ev(55.5, "PutRolePolicy", "iam.amazonaws.com", {"roleName": f"{P}-worker-role", "policyName": f"{P}-worker-policy", "policyDocument": worker_policy("invoices")}),
         ev(45.5, "PutRolePolicy", "iam.amazonaws.com", {"roleName": f"{P}-worker-role", "policyName": f"{P}-worker-policy", "policyDocument": worker_policy("receipts")}),

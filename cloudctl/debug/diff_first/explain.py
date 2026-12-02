@@ -79,13 +79,21 @@ def build_candidates(drift: list[DriftItem], changes: list[Change], window_start
         cands.append(Candidate(
             id=f"C{len(cands) + 1}", kind="drift", resource_key=d.resource_key,
             resource_name=d.resource_name, time=d.changed_at,
-            summary=f"{d.resource_name or d.resource_key}: {what}"
+            summary=f"{_label(d.resource_name, d.resource_key)}: {what}"
                     + ("" if d.changed_at else " (when it changed is unknown)")
                     + (f" [{d.route_label}]" if d.route_label else ""),
             evidence={"drift": [d.to_dict()], "route": d.route, "route_label": d.route_label,
                       "route_confidence": d.route_confidence, "fix_direction": d.fix_direction,
                       "route_evidence": d.route_evidence}))
     return cands, context
+
+
+def _label(name: str, key: str) -> str:
+    """A drifted resource by its name and, when the name alone doesn't say what
+    it is (an id like a mapping's UUID), its IaC address too."""
+    if not name or name == key:
+        return key or name
+    return f"{name} ({key})" if key and key.split(".")[-1] not in name else name
 
 
 def _changed_values(c: Candidate) -> list:

@@ -11,6 +11,7 @@ from rich.text import Text
 
 from cloudctl.commands._helpers import console, require_init
 from cloudctl.output.formatter import warn
+from cloudctl.terminal import stdin_is_interactive as _stdin_is_interactive
 
 app = typer.Typer(help="AI-powered cloud infrastructure debugging.")
 
@@ -24,7 +25,6 @@ def _probe_consent(plan: dict) -> dict:
     exactly what will run and why, then returns their decision. Runs under the
     probe module's lock, so prompts never overlap across parallel branches."""
     import os as _os  # noqa: PLC0415
-    import sys as _sys  # noqa: PLC0415
     console.print()
     console.print("[bold yellow]⚠  Active reproduction requested[/bold yellow]")
     console.print(f"    [bold]{plan['method']}[/bold] {plan['url']}")
@@ -40,7 +40,7 @@ def _probe_consent(plan: dict) -> dict:
     if _os.environ.get("CLOUDCTL_PROBE_AUTO", "").lower() in ("approve", "yes", "y"):
         console.print("[dim]    CLOUDCTL_PROBE_AUTO=approve — auto-approving[/dim]")
         return {"decision": "approve"}
-    if not _sys.stdin.isatty():
+    if not _stdin_is_interactive():
         console.print("[dim]    non-interactive session — declining probe[/dim]")
         return {"decision": "skip", "reason": "non-interactive session"}
     try:
@@ -697,7 +697,6 @@ def debug_issue(
             # ── Resolution agent ───────────────────────────────────────────
             if resolve:
                 import os as _os  # noqa: PLC0415
-                import sys as _sys  # noqa: PLC0415
                 from cloudctl.ai.resolution_agent import run as _resolve_run  # noqa: PLC0415
 
                 root = iac_root
@@ -715,7 +714,7 @@ def debug_issue(
                         base = base_branch          # --base-branch flag wins, no prompt
                     else:
                         base = "develop"
-                        if _sys.stdin.isatty():
+                        if _stdin_is_interactive():
                             try:
                                 base = console.input(
                                     "[dim]Base branch for fix PR [develop]: [/dim]"
@@ -731,7 +730,7 @@ def debug_issue(
                         if resolve_yes:
                             console.print("[dim]--yes given: auto-approved[/dim]")
                             return True
-                        if not _sys.stdin.isatty():
+                        if not _stdin_is_interactive():
                             warn("Non-interactive run without --yes: stopping at "
                                  f"the '{stage}' gate. Re-run with --yes to proceed.")
                             return False

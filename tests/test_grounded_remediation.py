@@ -293,6 +293,7 @@ def polluted_home(tmp_path, monkeypatch):
         {"type": "hint", "symptom_token": "orders", "resource": "platform-orders", "confirmed_count": 5,
          "region": "us-east-1"}) + "\n")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))     # Path.home() on Windows
     from cloudctl.ai import live_learner
     monkeypatch.setattr(live_learner, "_BASE", base)
     return base
