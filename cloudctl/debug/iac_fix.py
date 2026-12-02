@@ -263,7 +263,7 @@ def _related_blocks(root: Path, b: dict, blocks: list[dict]) -> list[dict]:
         if addr in _refs(o["text"]) or oaddr in _refs(b["text"]):
             if len(o["text"]) > _MAX_RELATED_CHARS:
                 continue
-            out.append({"file": str(o["file"].relative_to(root)), "start": o["start"], "end": o["end"],
+            out.append({"file": o["file"].relative_to(root).as_posix(), "start": o["start"], "end": o["end"],
                         "text": o["text"], "address": oaddr})
         if len(out) >= _MAX_RELATED:
             break
@@ -314,10 +314,10 @@ def _locate_terraform(root: Path, names: list[str]) -> list[Located]:
             for v in dict.fromkeys(re.findall(r"var\.([A-Za-z0-9_]+)", b["text"])):
                 vb = variables.get(v)
                 if vb:
-                    related.append({"file": str(vb["file"].relative_to(root)), "start": vb["start"],
+                    related.append({"file": vb["file"].relative_to(root).as_posix(), "start": vb["start"],
                                     "end": vb["end"], "text": vb["text"], "address": f"var.{v}"})
             related += _related_blocks(root, b, blocks)
-            found.append(Located("terraform", addr, str(b["file"].relative_to(root)), b["start"],
+            found.append(Located("terraform", addr, b["file"].relative_to(root).as_posix(), b["start"],
                                  b["end"], b["text"], name, how, score * 10 - rank, related))
     return found
 
@@ -362,7 +362,7 @@ def _locate_cdk_python(root: Path, names: list[str]) -> list[Located]:
                     continue
                 stmt = stmts.get(id(node), node)
                 s, e = stmt.lineno, stmt.end_lineno or stmt.lineno
-                found.append(Located("cdk", f'{cid.value} ({func})', str(p.relative_to(root)), s, e,
+                found.append(Located("cdk", f'{cid.value} ({func})', p.relative_to(root).as_posix(), s, e,
                                      "\n".join(lines[s - 1:e]), name, how, score * 10 - rank))
     return found
 
@@ -550,7 +550,7 @@ def _apply_edits(root: Path, loc: Located, edits: list[dict]) -> tuple[dict[str,
     problems: list[str] = []
     for e in edits:
         f, old, new = str(e.get("file", "")), e.get("old", ""), e.get("new", "")
-        f = f.lstrip("./")
+        f = f.replace("\\", "/").lstrip("./")      # shown paths are posix on every OS
         if f not in allowed:
             problems.append(f"edit to {f!r} rejected: not part of the located resource")
             continue

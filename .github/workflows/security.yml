@@ -9,6 +9,30 @@ on:
     - cron: "0 6 * * 1" # Every Monday 6 AM — weekly full scan
 
 jobs:
+  tests-windows:
+    # The laptop live runs are on Windows + Git Bash; catch Windows-only breaks
+    # (paths, CRLF checkouts, USERPROFILE, NUL stdin) before they reach it.
+    name: Tests (Windows)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[ai,gate,service]" pytest pytest-cov
+      - run: python -m pytest tests -q -p no:cacheprovider --no-cov -rfE
+
   security:
     name: Security Scan
     runs-on: ubuntu-latest

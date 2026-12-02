@@ -35,10 +35,12 @@ done
 echo "== 3. policy gate (plan only, never applied)"
 export AWS_PROFILE=AdministratorAccess-866018956458 AWS_REGION=us-east-1
 "$PY" -m venv "$WORK/ckv"
-if [ -d "$WORK/ckv/Scripts" ]; then CKV=$(cd "$WORK/ckv/Scripts" && pwd -W)/checkov.exe; CKPY=$WORK/ckv/Scripts/python.exe
+# pip installs checkov as a Python script plus checkov.cmd on Windows (no checkov.exe).
+# The gate runs that script with the venv's own python, so point it at the script.
+if [ -d "$WORK/ckv/Scripts" ]; then CKV=$(cd "$WORK/ckv/Scripts" && pwd -W)/checkov; CKPY=$WORK/ckv/Scripts/python.exe
 else CKV=$WORK/ckv/bin/checkov; CKPY=$WORK/ckv/bin/python; fi
 "$CKPY" -m pip install -q checkov==3.4.6 2>&1 | grep -v '^\[notice\]'
-"$CKV" --version || echo "CHECKOV NOT INSTALLED"
+"$CKPY" "$CKV" --version || echo "CHECKOV NOT INSTALLED"
 CFG=$(cd "$WORK" && pwd -W 2>/dev/null || pwd)/controlplane.yaml
 export CLOUDCTL_GATE_CONFIG=$CFG
 "$CC" gate init --cloud aws --account-id 866018956458 --region "$AWS_REGION" \

@@ -209,3 +209,14 @@ def test_cli_agent_shows_fix_and_keeps_confidence(tf, tmp_path, no_tools, monkey
     assert d["confidence"] == "MEDIUM"
     assert d["iac_fix"]["status"] == "suggested"
     assert d["deployment_source"] == "terraform" and d["iac_file_hint"].startswith("main.tf:13-24")
+
+
+def test_edit_paths_are_posix_on_every_os(cdk, no_tools, monkeypatch):
+    # Shown paths use "/" on Windows too, and an edit naming the file with "\" still lands.
+    monkeypatch.setenv("CLOUDCTL_IAC_FIX_CHECK", "0")
+    hits, _ = iac_fix.locate(cdk, iac_fix.candidate_names(DIAG))
+    assert "\\" not in hits[0].file
+    client = _model({"edits": [{"file": "stacks\\orders_stack.py",
+                                "old": "            write_capacity=1,", "new": "            write_capacity=10,"}]})
+    out = iac_fix.suggest_fix(DIAG, str(cdk), client=client, model_id="m")
+    assert out["status"] == "suggested" and out["file"] == "stacks/orders_stack.py"
