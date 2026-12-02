@@ -479,7 +479,7 @@ def score(sid: str | None) -> None:
 
 
 _DF_GROUPS = ("causes", "likely_reverts", "one_off_actions", "unchecked_leads", "may_be_over", "standing",
-              "unexplained")
+              "unexplained", "not_causes", "found")
 
 
 def summary(runs: Path) -> str:
@@ -505,6 +505,18 @@ def summary(runs: Path) -> str:
                      f"scenario {meta.get('scenario_total_s', '?')} s, symptom seen {meta.get('symptom_seen', '?')}")
         if sc.get("notes"):
             lines.append(f"  notes: {'; '.join(sc['notes'])}")
+        if res.get("root_cause"):
+            lines.append(f"  root cause: {str(res['root_cause'])[:600]}")
+        for extra in (res.get("additional_causes") or [])[:4]:
+            lines.append(f"  also: {str(extra.get('summary', extra) if isinstance(extra, dict) else extra)[:200]}")
+        fix = res.get("iac_fix") if isinstance(res.get("iac_fix"), dict) else {}
+        if fix:
+            lines.append(f"  iac fix: {fix.get('status')} on {fix.get('resource')} ({str(fix.get('how') or '')[:120]})"
+                         + (f"; searched {', '.join(map(str, (fix.get('searched_for') or [])[:5]))}"
+                            if fix.get("searched_for") else ""))
+            if fix.get("diff"):
+                lines.append("  iac diff: " + " | ".join(
+                    ln for ln in str(fix["diff"]).splitlines() if ln[:1] in "+-" and ln[:3] not in ("+++", "---"))[:400])
         lines.append(f"  model asked: {json.dumps(meta.get('model_env') or {})}")
         lines.append(f"  models used: {json.dumps(meta.get('models') or res.get('_models'))}")
         df = res.get("diff_first")
@@ -625,7 +637,8 @@ def main() -> None:
     elif a.command == "teardown":
         teardown()
     elif a.command == "summary":
-        print(summary(RUNS))
+        # `summary <runs folder>` reads a kept run folder (runs-<stamp>) instead of runs/
+        print(summary(HERE / a.sid if a.sid else RUNS))
 
 
 if __name__ == "__main__":
