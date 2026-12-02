@@ -9,6 +9,7 @@ what it can honestly say in that state, with no scenario-specific rules.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -442,12 +443,36 @@ def test_harness_summary_prints_models_and_diff_first_groups(tmp_path):
     assert mod.summary(tmp_path / "missing").endswith("no results in " + str(tmp_path / "missing"))
 
 
+def _posix_bash():
+    """A bash that can read this checkout. On Windows, plain ``bash`` resolves to
+    System32's WSL launcher before PATH, so look for Git for Windows' bash."""
+    import shutil
+    if os.name != "nt":
+        return shutil.which("bash")
+    git = shutil.which("git")
+    if git:
+        root = Path(git).resolve().parent.parent       # <Git>/cmd/git.exe or <Git>/bin/git.exe
+        for cand in (root / "bin" / "bash.exe", root / "usr" / "bin" / "bash.exe"):
+            if cand.is_file():
+                return str(cand)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    return None
+
+
 def test_live_pass_script_is_valid_bash_and_always_tears_down():
     """The one-shot laptop pass parses, stops before AWS on a wrong head, and traps teardown."""
     import subprocess
     sh = Path(__file__).parent.parent / "e2e/complex-app/live_pass.sh"
-    assert subprocess.run(["bash", "-n", str(sh)]).returncode == 0
-    text = sh.read_text()
+    raw = sh.read_bytes()
+    assert b"\r\n" not in raw, "live_pass.sh must be checked out with LF endings (see .gitattributes)"
+    text = raw.decode("utf-8")
+    bash = _posix_bash()
+    if bash is None:
+        pytest.skip("no POSIX bash (Git for Windows) found")
+    # The script on stdin: no Windows-to-POSIX path translation involved.
+    assert subprocess.run([bash, "-n"], input=text, text=True).returncode == 0
     assert "trap finish EXIT" in text and "python run.py teardown" in text
     # Guards come before the first AWS or terraform call.
     first_aws = min(text.index("aws sts"), text.index("run.py deploy"))

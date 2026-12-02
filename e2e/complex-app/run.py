@@ -102,7 +102,11 @@ def _edit(edits: list[dict], forward: bool) -> None:
     planned = []
     for e in edits:
         path = APP / e["file"]
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes().decode("utf-8")
+        # Keep the file's own line endings (a Windows checkout may be CRLF), so
+        # inject + revert leaves the clone with no tracked edits.
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        text = raw.replace("\r\n", "\n")
         old, new = (e["before"], e["after"]) if forward else (e["after"], e["before"])
         n = text.count(old)
         if n != 1:
@@ -110,9 +114,9 @@ def _edit(edits: list[dict], forward: bool) -> None:
             state = "already applied" if already else f"found {n} times"
             sys.exit(f"{e['file']}: edit anchor {state}; expected exactly once. "
                      f"Is another scenario still injected? Try `python run.py revert <id>`.")
-        planned.append((path, text.replace(old, new, 1)))
-    for path, text in planned:
-        path.write_text(text, encoding="utf-8", newline="\n")
+        planned.append((path, text.replace(old, new, 1), eol))
+    for path, text, eol in planned:
+        path.write_text(text, encoding="utf-8", newline=eol)
 
 
 def active() -> dict:

@@ -23,10 +23,15 @@ case "$head" in
   *) echo "STOP: origin/$branch is '${head:-missing}', expected $want. Run: git fetch origin $branch"; exit 1 ;;
 esac
 # Tracked edits block the run, except files already identical to the branch's
-# copy (such as a script checked out from it earlier).
+# copy (such as a script checked out from it earlier) and files whose only change
+# is line endings (CRLF from a Windows editor): those are restored, losing nothing.
 dirty=""
 for f in $(git diff --name-only HEAD); do
-  git diff --quiet "origin/$branch" -- "$f" || dirty="$dirty $f"
+  git diff --quiet "origin/$branch" -- "$f" && continue
+  if git diff --quiet --ignore-cr-at-eol HEAD -- "$f"; then
+    git checkout -q HEAD -- "$f" && echo "== restored line endings only: $f" && continue
+  fi
+  dirty="$dirty $f"
 done
 if [ -n "$dirty" ]; then
   echo "tracked edits:$dirty"

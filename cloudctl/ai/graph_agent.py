@@ -4352,8 +4352,8 @@ def debug_incident_graph(
             intr = final_state["__interrupt__"]
             payload = intr[0].value if isinstance(intr, (list, tuple)) else getattr(intr, "value", {})
             question = (payload or {}).get("question", "Additional context?")
-            import sys as _sys
-            if _sys.stdin.isatty():
+            from cloudctl.terminal import stdin_is_interactive
+            if stdin_is_interactive():
                 print(f"\n[agent] {question}")
                 _asked = time.monotonic()
                 try:

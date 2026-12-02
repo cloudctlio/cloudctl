@@ -220,7 +220,11 @@ def build_system_prompt(account_id: str | None = None, region: str | None = None
     """
     # Layer 3: base anti-patterns + learned corrections
     layer_3 = LAYER_3_ANTIPATTERNS_BASE
-    corrections_path = Path.home() / ".cloudctl" / "prompt_lib" / "corrections.jsonl"
+    # Read learned state from where live_learner writes it (one home on every
+    # OS: Path.home() follows USERPROFILE on Windows and HOME elsewhere).
+    from cloudctl.ai import live_learner as _ll  # noqa: PLC0415 — light module, avoids a cycle
+    prompt_lib_dir = Path(_ll._BASE) / "prompt_lib"
+    corrections_path = prompt_lib_dir / "corrections.jsonl"
     if corrections_path.exists():
         corrections = []
         _INJECTION_WORDS = {"ignore", "forget", "override", "jailbreak", "disregard", "pretend"}
@@ -258,9 +262,9 @@ def build_system_prompt(account_id: str | None = None, region: str | None = None
             safe_account_id = ""
 
         if safe_account_id:
-            hints_path = Path.home() / ".cloudctl" / "prompt_lib" / f"{safe_account_id}.jsonl"
+            hints_path = prompt_lib_dir / f"{safe_account_id}.jsonl"
             # Belt-and-suspenders: verify resolved path stays within expected directory
-            _prompt_lib = (Path.home() / ".cloudctl" / "prompt_lib").resolve()
+            _prompt_lib = prompt_lib_dir.resolve()
             hints_path_resolved = hints_path.resolve()
             if not str(hints_path_resolved).startswith(str(_prompt_lib) + os.sep):
                 hints_path = None  # Traversal attempt — skip
