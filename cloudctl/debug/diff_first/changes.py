@@ -210,6 +210,121 @@ def classify(changes: list[Change], window: IncidentWindow,
     return changes
 
 
+# Calls on a resource within this long of the call that created it, by the
+# same caller, are part of building it (one IaC apply).
+CREATE_BURST_S = 300
+
+
+def mark_worked_after(changes: list[Change], series: dict[str, dict[str, list]],
+                      period: int = 60) -> list[Change]:
+    """Rule out calls that built a resource that then worked.
+
+    A call made while its resource was being created (the Create call itself,
+    or one by the same caller within ``CREATE_BURST_S`` of it, such as the
+    AddPermission or CreateRoute an IaC apply makes right after CreateFunction
+    or CreateApi) set the resource up as it then ran. When that resource's own
+    metrics later show work that succeeded (traffic in, fewer errors than
+    traffic, in two buckets after the call), the call did not break it.
+
+    The incident window can't rule these out when the last healthy point is
+    unknown or sits at the deploy, and a deploy-time call that nothing later
+    set again (AddPermission, CreateRoute) then stays a candidate and gets
+    ranked as the cause. ``series`` is {resource key: {role: [(time, value)]}}
+    as the window code builds it. Changes on resources with no metrics are
+    left as they are."""
+    created: dict[str, tuple[datetime, str]] = {}
+    for c in changes:
+        t = to_dt(c.time)
+        if c.error_code or not c.resource_key or t is None or not c.event_name.startswith("Create"):
+            continue
+        for k in c.resource_key.split(","):
+            created.setdefault(k, (t, c.actor))
+    for c in changes:
+        if c.status != "candidate":
+            continue
+        t = to_dt(c.time)
+        if t is None:
+            continue
+        for k in filter(None, c.resource_key.split(",")):
+            born = created.get(k)
+            if not born or not born[0] <= t <= born[0] + timedelta(seconds=CREATE_BURST_S):
+                continue
+            if born[1] and c.actor and born[1] != c.actor:
+                continue
+            when = _good_work_after(series.get(k) or {}, t + timedelta(seconds=period))
+            if when:
+                c.status = "worked_after"
+                c.reason = (f"made while {c.resource_name or k} was being created, and it then did work "
+                            f"that succeeded (from {iso(when)}): it built the resource as it ran, so it "
+                            "is not what broke it")
+                break
+    return changes
+
+
+def _good_work_after(roles: dict[str, list], after: datetime, need: int = 2) -> datetime | None:
+    """First bucket at or after ``after`` from which the resource handled work
+    with fewer errors than work, in ``need`` buckets."""
+    work = roles.get("in") or []
+    errs = {t: v for t, v in roles.get("errors") or []}
+    good = [t for t, v in work if t >= after and (v or 0) > 0 and (errs.get(t) or 0.0) < v]
+    return good[0] if len(good) >= need else None
+
+
+def _short_diff(new: Any, old: Any, ctx: int = 24, width: int = 70) -> tuple[str, str]:
+    """The part of two values that differs, with a little context, so a long
+    JSON pattern or policy shows "...OrderCompleted..." vs "...OrderProcessed..."."""
+    def txt(v: Any) -> str:
+        return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+    a, b = txt(new), txt(old)
+    if len(a) <= width and len(b) <= width:
+        return a, b
+    i = 0
+    while i < min(len(a), len(b)) and a[i] == b[i]:
+        i += 1
+    j = 0
+    while j < min(len(a), len(b)) - i and a[-1 - j] == b[-1 - j]:
+        j += 1
+    lo = max(0, i - ctx)
+
+    def cut(x: str) -> str:
+        hi = min(len(x), len(x) - j + ctx)
+        return ("…" if lo else "") + x[lo:hi][:width] + ("…" if hi < len(x) else "")
+    return cut(a), cut(b)
+
+
+def value_changes(params: dict, resource_key: str, time: str, changes: list[Change],
+                  limit: int = 4) -> str:
+    """What a call set, next to what the same settings held before it (from the
+    latest earlier call that set them on the same resource): "timeout 2 (was
+    10)". Empty when the call sets no settings. Generic: request parameter
+    names only."""
+    want = _value_keys(params or {})
+    if not want:
+        return ""
+    mine = set(filter(None, resource_key.split(",")))
+    t = to_dt(time)
+    prev: dict[str, Any] = {}
+    for d in changes:
+        dt = to_dt(d.time)
+        if d.error_code or not d.resource_key or not (mine & set(d.resource_key.split(","))):
+            continue
+        if t is None or dt is None or dt >= t:
+            continue
+        for k, v in _value_keys(d.params).items():
+            prev[k.split(".")[-1]] = v
+    parts = []
+    for k, v in want.items():
+        leaf = k.split(".")[-1]
+        if leaf in prev and prev[leaf] != v:
+            n, o = _short_diff(v, prev[leaf])
+            parts.append(f"{k} {n} (was {o})")
+        elif leaf not in prev:
+            parts.append(f"{k} {_short_diff(v, '')[0]}")
+    changed = [p for p in parts if "(was " in p]
+    shown = (changed or parts)[:limit]
+    return "; ".join(shown)
+
+
 def _restores(c: Change, earlier: list[Change], mine: set[str], keys: set[str]) -> bool:
     """True when ``c`` sets its settings back to what they were before the
     latest earlier change of them (A -> B, then this sets A again)."""
