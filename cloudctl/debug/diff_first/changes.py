@@ -19,7 +19,7 @@ from typing import Any
 
 from cloudctl.debug.diff_first.model import Change, IncidentWindow, Resource, iso, to_dt
 from cloudctl.debug.diff_first.normalize import flatten, norm_key
-from cloudctl.debug.diff_first.resolve import Resolver
+from cloudctl.debug.diff_first.resolve import _SERVICE_ALIASES, Resolver, type_service
 
 _ID_SUFFIXES = ("name", "arn", "id", "url", "uuid", "identifier")
 
@@ -38,13 +38,30 @@ def _id_params(params: dict) -> list[tuple[str, Any]]:
     return out
 
 
+def _event_service(row: dict) -> str:
+    """The AWS service that handled the call (``lambda.amazonaws.com`` -> lambda)."""
+    src = str(row.get("event_source") or "").lower()
+    if not src.endswith(".amazonaws.com"):
+        return ""
+    svc = norm_key(src[: -len(".amazonaws.com")])
+    return _SERVICE_ALIASES.get(svc, svc)
+
+
 def match_resources(row: dict, rs: Resolver) -> list[str]:
     keys: set[str] = set()
+    types = row.get("resource_types") or {}
     for x in row.get("resources") or []:
         if x:
-            keys |= rs.resolve_str(str(x))
+            keys |= rs.resolve_str(str(x), types.get(x, ""))
     for k, v in _id_params(row.get("params") or {}):
         keys |= rs.resolve(v, None, k)
+    # A bare name can fit resources of several services. The change is to the
+    # one the called service owns (a Lambda call changes the function, not an
+    # HTTP API that happens to share its name), when one of them is.
+    svc = _event_service(row)
+    if svc and len(keys) > 1:
+        own = {k for k in keys if type_service(rs.resources[k].type) == svc}
+        keys = own or keys
     return sorted(keys)
 
 
@@ -53,6 +70,10 @@ def _value_keys(params: dict) -> dict[str, Any]:
     flat = flatten(params or {})
     return {k: v for k, v in flat.items()
             if not k.split(".")[-1].endswith(_ID_SUFFIXES)}
+
+
+_CALLER_FIELDS = ("cloud", "principal", "principal_type", "user_agent", "source_ip", "invoked_by",
+                  "console", "client_app", "correlation_id")
 
 
 def to_changes(rows: list[dict], resources: dict[str, Resource]) -> list[Change]:
@@ -71,7 +92,8 @@ def to_changes(rows: list[dict], resources: dict[str, Resource]) -> list[Change]
             keys = specific or keys
         ch = Change(time=row.get("time") or "", event_name=row.get("event_name", ""),
                     event_source=row.get("event_source", ""), actor=row.get("actor", ""),
-                    params=row.get("params") or {}, error_code=row.get("error_code", ""))
+                    params=row.get("params") or {}, error_code=row.get("error_code", ""),
+                    **{k: row[k] for k in _CALLER_FIELDS if row.get(k) not in (None, "")})
         ch.resource_key = ",".join(keys)
         ch.resource_name = ", ".join(dict.fromkeys(resources[k].label() for k in keys))
         out.append(ch)
@@ -79,8 +101,11 @@ def to_changes(rows: list[dict], resources: dict[str, Resource]) -> list[Change]
 
 
 def classify(changes: list[Change], window: IncidentWindow,
-             live_configs: dict[str, dict] | None = None) -> list[Change]:
-    """Set ``status`` and ``reason`` on every change (in place) and return them."""
+             live_configs: dict[str, dict] | None = None,
+             observer_keys: set[str] | None = None) -> list[Change]:
+    """Set ``status`` and ``reason`` on every change (in place) and return them.
+    ``observer_keys``: resources that only watch the system; a change that
+    touches nothing else gets status ``observer``."""
     start, end = to_dt(window.start), to_dt(window.end)
     live_configs = live_configs or {}
     for i, c in enumerate(changes):
@@ -90,6 +115,11 @@ def classify(changes: list[Change], window: IncidentWindow,
             continue
         if not c.resource_key:
             c.status, c.reason = "unmatched", "touches nothing in the app's resources"
+            continue
+        if observer_keys and set(c.resource_key.split(",")) <= observer_keys:
+            c.status = "observer"
+            c.reason = ("changes a monitor (alarm, alert rule, dashboard or log pipeline): it can hide "
+                        "an outage but cannot stop work flowing, so it is never a cause")
             continue
         if start and t and t < start:
             c.status = "before_window"
