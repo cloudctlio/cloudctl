@@ -302,9 +302,11 @@ def test_windows_checkov_runs_without_an_exe(tmp_path, monkeypatch):
         assert eng.command() == [sys.executable, str(script)]     # --version check ran and matched
 
 
-def test_a_non_windows_program_fails_closed(tmp_path):
+def test_a_program_that_cannot_start_fails_closed(tmp_path):
     bad = tmp_path / "checkov"
     bad.write_text("")
     bad.chmod(0o755)
-    with pytest.raises(EngineError, match="checkov --version"):
+    # POSIX finds it and can't exec it; Windows doesn't count an extensionless
+    # file as a program at all. Either way the gate rejects, never crashes.
+    with pytest.raises(EngineError, match="checkov --version|not installed"):
         CheckovEngine.from_params({"version": "3.4.6", "binary": str(bad)}).command()
