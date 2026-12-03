@@ -33,7 +33,11 @@ For each fault, `record`:
 1. deploys a **fresh stack** for that fault only (names `cctl-ev-<fault>-<random>`,
    tags `project=cctl-evalset`, `eval_run=<prefix>`), in a working copy of the app
    under `runs/<fault>/iac` (the repo's files are never edited);
-2. runs healthy traffic for 4 minutes and checks the app is healthy;
+2. runs healthy traffic for 4 minutes and checks the app is healthy. If it still isn't
+   after 2 more minutes, the fault is **not injected and cctl doesn't run**: the stack
+   is destroyed and `runs/<fault>/invalid.json` says why. Whatever cctl found on an app
+   that was already broken would be about that breakage, not the fault, so invalid
+   recordings are listed in the scorecard and never counted (live or replay);
 3. injects the fault: a "bad commit" (Terraform edits + apply) and/or an
    out-of-band change made with the AWS API, as written in `catalog/<app>.json`;
 4. waits until the symptom shows (queue backlog, 5xx, failed executions...);
@@ -47,7 +51,13 @@ Because each fault has its own stack, one fault's errors can't leak into the nex
 one's logs or metrics (the cause of the s3/s4 "blames the previous scenario"
 results on Dec 2). o08 and p09 leave an earlier incident in the logs on purpose.
 
-Recording is resumable: a fault with `runs/<id>/done.json` is skipped.
+Recording is resumable: a fault with `runs/<id>/done.json` is skipped (an invalid one
+is recorded again).
+
+Line endings: the apps deploy shell and Python files into Linux, so `.gitattributes`
+keeps them LF and `copy_app` rewrites any CRLF to LF in the working copy. A Windows
+checkout made with `core.autocrlf=true` before that (the first w02 recording) gave
+the ECS worker a CRLF entrypoint, which crashed every task before the fault went in.
 
 ## How it's replayed (anywhere with a model key)
 

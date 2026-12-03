@@ -26,6 +26,9 @@ instead of a scenario:
   too_slow             over 600 s (live runs only)
   low_fidelity         replay served under 80% of reads from the recording (not comparable)
 
+A recording whose app wasn't healthy before the fault went in (baseline_healthy false, or
+invalid.json) is INVALID: listed, never counted, live or replay.
+
 Verdict: PASS = everything right; PARTIAL = root cause right, something else wrong;
 FAIL = root cause wrong (or a cause named on a healthy app).
 """
@@ -81,6 +84,17 @@ def diff_lines(diff: str) -> tuple[str, str]:
 
 def _names_fault(sentence: str, groups: list[str]) -> bool:
     return all(_rx(g).search(sentence) for g in groups)
+
+
+_PREFIX_ANY = r"cctl-ev-[a-z0-9]+-[a-z0-9]+"
+
+
+def deployed_name_patterns(iac_resources: list[str], prefix: str | None = None, app: str | None = None) -> list[str]:
+    """Regexes for the names the ground-truth resources deploy under. Naming the deployed
+    resource (cctl-ev-p03-mz13-enrich) localizes it as well as the IaC address does."""
+    pre = re.escape(prefix) if prefix else _PREFIX_ANY
+    return [rf"(?<![\w-]){pre}-{re.escape(n)}(?:-\d{{12}})?(?![\w-])"
+            for n in catalog.deployed_names(iac_resources, app)]
 
 
 def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[dict] | None = None) -> dict:
@@ -149,7 +163,8 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
     per = []
     for f in gt["faults"]:
         hit = [bool(_rx(g).search(rc)) for g in f["root_cause_all"]]
-        loc = _any(f.get("localize_any", []), rc)
+        loc = _any(f.get("localize_any", []), rc) or _any(
+            deployed_name_patterns(f["iac_resources"], meta.get("prefix"), meta.get("app")), rc)
         res_ok = fix_res in f["iac_resources"]
         wrong = _any(f.get("wrong_fix_any", []), added)
         if drift:
@@ -249,7 +264,8 @@ def aggregate(rows: list[dict], exclude_low_fidelity: bool = True) -> dict:
     """Accuracy over runs, with a 95% Wilson interval over FAULTS (runs of one fault are not
     independent, so each fault counts once: its pass rate across its runs), plus the spread
     across repeat runs (run 1 of every fault, run 2 of every fault, ...)."""
-    use = [r for r in rows if not (exclude_low_fidelity and "low_fidelity" in r["classes"])]
+    use = [r for r in rows if r["verdict"] != "INVALID"
+           and not (exclude_low_fidelity and "low_fidelity" in r["classes"])]
     by_fault: dict[str, list[dict]] = defaultdict(list)
     for r in use:
         by_fault[r["fault"]].append(r)
@@ -281,6 +297,7 @@ def aggregate(rows: list[dict], exclude_low_fidelity: bool = True) -> dict:
     out["by_kind"] = {k: block({f: rs for f, rs in by_fault.items() if k in rs[0]["kinds"]}) for k in kinds}
     out["failure_classes"] = dict(Counter(c for r in use for c in r["classes"]).most_common())
     out["excluded_low_fidelity"] = sum("low_fidelity" in r["classes"] for r in rows)
+    out["invalid"] = {r["fault"]: r["invalid"] for r in rows if r["verdict"] == "INVALID"}
     fids = [r["fidelity"] for r in rows if r.get("fidelity") is not None]
     if fids:
         out["replay_fidelity"] = {"min": min(fids), "mean": round(sum(fids) / len(fids), 3)}
@@ -302,13 +319,26 @@ def report_md(rows: list[dict], agg: dict) -> str:
     L += ["", "Why runs missed (count of runs): " + (", ".join(f"{k} {v}" for k, v in agg["failure_classes"].items()) or "none")]
     if agg.get("excluded_low_fidelity"):
         L.append(f"Excluded {agg['excluded_low_fidelity']} replay runs with fidelity under {_pct(MIN_FIDELITY)}.")
+    if agg.get("invalid"):
+        L.append("Not counted, recording invalid (record again): "
+                 + ", ".join(f"{k} ({v})" for k, v in sorted(agg["invalid"].items())) + ".")
     L += ["", "| Fault | Run | Mode | Verdict | Root cause | Conf | Fix | Classes |", "|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["fault"], r["mode"], r.get("run") or 0)):
+        if r["verdict"] == "INVALID":
+            L.append(f"| {r['fault']} {r['name']} | - | {r['mode']} | INVALID | - | - | - | {r['invalid']} |")
+            continue
         L.append(f"| {r['fault']} {r['name']} | {r.get('run') or '-'} | {r['mode']} | {r['verdict']} | "
                  f"{r.get('root_cause_found') or ('yes' if r['root_cause_ok'] else 'no')} | {r['confidence']} | "
                  f"{'yes' if r['iac_fix_ok'] else 'no'} ({r['iac_fix_resource'] or r['iac_fix_status']}) | "
                  f"{', '.join(r['classes']) or '-'} |")
     return "\n".join(L) + "\n"
+
+
+def invalid_row(fault: dict, reason: str) -> dict:
+    return {"fault": fault["id"], "name": fault["name"], "split": fault["split"], "kinds": fault["kinds"],
+            "mode": "live", "run": None, "verdict": "INVALID", "invalid": reason, "classes": [],
+            "root_cause_ok": None, "confidence": "-", "seconds": None, "iac_fix_ok": None,
+            "iac_fix_resource": None, "iac_fix_status": "-", "notes": [f"not scored: {reason}"]}
 
 
 def collect(runs: Path, split: str | None = None, mode: str | None = None) -> list[dict]:
@@ -320,6 +350,17 @@ def collect(runs: Path, split: str | None = None, mode: str | None = None) -> li
     rows = []
     for fid, f in sorted(faults.items()):
         d = runs / fid
+        live_meta = json.loads((d / "live.meta.json").read_text(encoding="utf-8")) if (d / "live.meta.json").exists() else {}
+        bad = None
+        if (d / "invalid.json").exists():
+            bad = json.loads((d / "invalid.json").read_text(encoding="utf-8")).get("reason", "invalid")
+        elif live_meta.get("baseline_healthy") is False:
+            bad = "baseline_unhealthy"
+        if bad:
+            # Recorded on an app that was already broken: the answer is about that breakage,
+            # not the fault, so it's listed but never counted (live or replay).
+            rows.append(invalid_row(f.data, bad))
+            continue
         cands = []
         if mode in (None, "live") and (d / "live.json").exists():
             cands.append((d / "live.json", d / "live.meta.json", "live", None))
@@ -328,7 +369,9 @@ def collect(runs: Path, split: str | None = None, mode: str | None = None) -> li
                 if (rd / "result.json").exists():
                     cands.append((rd / "result.json", rd / "meta.json", "replay", int(rd.name) if rd.name.isdigit() else rd.name))
         for res, metap, m, run in cands:
-            meta = json.loads(metap.read_text()) if metap.exists() else {}
+            meta = json.loads(metap.read_text(encoding="utf-8")) if metap.exists() else {}
+            meta.setdefault("prefix", live_meta.get("prefix"))
+            meta.setdefault("app", f.app)
             meta.update({"mode": m, "run": run})
             try:
                 result = json.loads(res.read_text(encoding="utf-8"))

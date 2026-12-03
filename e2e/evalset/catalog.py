@@ -66,13 +66,56 @@ def load(apps: list[str] | None = None, split: str | None = None, ids: list[str]
     return out
 
 
+# Files the apps deploy as text. A Windows checkout with core.autocrlf=true turns
+# them into CRLF, and a CRLF shell script fails in a Linux container
+# ("set: -\r: invalid option") before the fault is ever injected.
+TEXT_SUFFIXES = {".sh", ".tf", ".tfvars", ".py", ".json", ".yaml", ".yml", ".txt", ".md", ".hcl", ".tpl", ".asl"}
+
+
+def normalize_eol(root: Path) -> list[str]:
+    """Rewrite CRLF as LF in every text file under root. Returns the files changed."""
+    changed = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in TEXT_SUFFIXES:
+            continue
+        raw = p.read_bytes()
+        if b"\r\n" in raw:
+            p.write_bytes(raw.replace(b"\r\n", b"\n"))
+            changed.append(str(p.relative_to(root)))
+    return changed
+
+
 def copy_app(app: str, dest: Path) -> Path:
-    """Copy an app's Terraform (no state, no build output) to dest."""
+    """Copy an app's Terraform (no state, no build output) to dest, with LF line endings,
+    so what deploys is byte-for-byte the same on Windows and Linux."""
     if dest.exists():
         shutil.rmtree(dest)
     shutil.copytree(APPS / app, dest, ignore=shutil.ignore_patterns(
         ".terraform", ".build", "*.tfstate", "*.tfstate.*", ".terraform.lock.hcl"))
+    normalize_eol(dest)
     return dest
+
+
+_NAME_ATTR = re.compile(r'^\s*(?:name|function_name|family|alarm_name|bucket)\s*=\s*"[^"$]*\$\{var\.prefix\}-([a-z0-9][a-z0-9-]*?)-?(?:\$\{[^"]*)?"',
+                        re.M)
+
+
+def deployed_names(iac_resources: list[str], app: str | None = None) -> list[str]:
+    """The name suffix each IaC resource deploys under ("${var.prefix}-<suffix>"), read from
+    the app's Terraform. Lets the scorer accept the deployed name (cctl-ev-p03-ab12-enrich)
+    as naming the resource, the same as aws_lambda_function.enrich."""
+    want = set(iac_resources)
+    out: list[str] = []
+    for d in ([APPS / app] if app else sorted(p for p in APPS.iterdir() if p.is_dir())):
+        for tf in sorted(d.glob("*.tf")):
+            text = tf.read_bytes().decode("utf-8").replace("\r\n", "\n")
+            for m in re.finditer(r'^resource\s+"([\w-]+)"\s+"([\w-]+)"\s*\{(.*?)^\}', text, re.M | re.S):
+                if f"{m.group(1)}.{m.group(2)}" not in want:
+                    continue
+                n = _NAME_ATTR.search(m.group(3))
+                if n and n.group(1) not in out:
+                    out.append(n.group(1))
+    return out
 
 
 def apply_edits(root: Path, edits: list[dict]) -> list[tuple[str, str]]:

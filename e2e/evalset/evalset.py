@@ -233,9 +233,26 @@ def wait_symptom(f: catalog.Fault, drv, max_s: int) -> tuple[bool, dict, float]:
     return ok, facts, time.time() - t0
 
 
+class BaselineUnhealthy(Exception):
+    def __init__(self, facts) -> None:
+        super().__init__("baseline unhealthy")
+        self.facts = facts
+
+
+def baseline_invalid(fid: str) -> str | None:
+    """Why a recording can't be scored, or None. A recording made on an app that was
+    already broken before the fault is about that breakage, not the fault."""
+    d = fdir(fid)
+    if (d / "invalid.json").exists():
+        return (read_json(d / "invalid.json", {}) or {}).get("reason", "invalid")
+    if (read_json(d / "live.meta.json", {}) or {}).get("baseline_healthy") is False:
+        return "baseline_unhealthy"
+    return None
+
+
 def record_one(f: catalog.Fault, a) -> None:
     d = fdir(f.id)
-    if (d / "done.json").exists() and not a.force:
+    if (d / "done.json").exists() and not a.force and not baseline_invalid(f.id):
         log(f"{f.id}: already recorded (use --force to redo)")
         return
     why = unmet_requirements(f)
@@ -277,6 +294,10 @@ def record_one(f: catalog.Fault, a) -> None:
             ok, facts = drv.healthy()
         meta["baseline_healthy"], meta["baseline"] = ok, facts
         log(f"{f.id}: baseline {'healthy' if ok else 'NOT healthy'}: {json.dumps(facts, default=str)[:200]}")
+        if not ok and not getattr(a, "allow_unhealthy_baseline", False):
+            # The app was already broken before the fault went in, so whatever cctl finds is
+            # not about the fault. Don't inject, don't spend a cctl run, don't score it.
+            raise BaselineUnhealthy(facts)
 
         originals: list = []
         meta["phases"] = []
@@ -327,6 +348,13 @@ def record_one(f: catalog.Fault, a) -> None:
                                env=senv, timeout=900)
             meta["sweep"] = (r.stdout.strip().splitlines() or ["?"])[-1][:2000]
             log(f"{f.id}: sweep {meta['sweep'][:160]}")
+    except BaselineUnhealthy as exc:
+        meta["invalid"] = "baseline_unhealthy"
+        write_json(d / "invalid.json", {"at": now_iso(), "reason": "baseline_unhealthy", "baseline": exc.facts,
+                                        "hint": "the app was broken before the fault; see terraform.log and the "
+                                                "app's logs, fix the harness, then record this fault again"})
+        log(f"{f.id}: INVALID: the app wasn't healthy before the fault, so no fault and no cctl run; "
+            f"tearing down (record it again once the app deploys healthy)")
     except Exception as exc:  # noqa: BLE001
         meta["error"] = f"{type(exc).__name__}: {exc}"
         log(f"{f.id}: ERROR {meta['error'][:400]}")
@@ -342,7 +370,7 @@ def record_one(f: catalog.Fault, a) -> None:
             destroy(f.id, iac, prefix, tflog)
         meta["finished_at"] = now_iso()
         write_json(d / "live.meta.json", meta)
-    if "error" not in meta and (d / "live.json").exists():
+    if "error" not in meta and "invalid" not in meta and (d / "live.json").exists():
         peers = [x.data for x in catalog.load(apps=[f.app])]
         row = scorer.score_one(f.data, read_json(d / "live.json", {}), {**meta, "mode": "live"}, peers)
         write_json(d / "done.json", {"at": now_iso(), "verdict": row["verdict"], "classes": row["classes"]})
@@ -407,6 +435,10 @@ def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
     rd = d / "replay" / str(run)
     if (rd / "result.json").exists() and not a.force:
         return None
+    bad = baseline_invalid(f.id)
+    if bad:
+        log(f"{f.id} replay {run}: skipped, the recording is invalid ({bad}); record it again first")
+        return None
     if rd.exists():
         shutil.rmtree(rd)
     iac = rd / "iac"
@@ -421,7 +453,9 @@ def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
                 "CLOUDCTL_TF_SHOW": "0"})
     if (d / "diff-first.json").exists():
         env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str((d / "diff-first.json").resolve())
-    meta = {"fault": f.id, "run": run, "mode": "replay", "started_at": now_iso()}
+    live_meta = read_json(d / "live.meta.json", {}) or {}
+    meta = {"fault": f.id, "app": f.app, "prefix": live_meta.get("prefix"), "run": run, "mode": "replay",
+            "started_at": now_iso()}
     if a.no_guard:
         meta.update(run_cctl(cctl_cmd(f.symptom, iac, rd / "result.json"), env, rd / "cctl.log", a.cctl_timeout))
     else:
@@ -760,7 +794,8 @@ def cmd_status(a) -> None:
         done = read_json(d / "done.json")
         skipped = read_json(d / "skipped.json")
         reps = len(list((d / "replay").glob("*/result.json"))) if (d / "replay").exists() else 0
-        live = done["verdict"] if done else ("skipped" if skipped else "-")
+        bad = baseline_invalid(f.id)
+        live = "INVALID" if bad else (done["verdict"] if done else ("skipped" if skipped else "-"))
         print(f"{f.id:4} {f.app:9} stage={st:10} live={live:8} replays={reps}")
 
 
@@ -780,6 +815,9 @@ def main() -> int:
     ap.add_argument("--no-terraform", action="store_true", help="validate: skip terraform validate/fmt")
     ap.add_argument("--keep-low-fidelity", action="store_true")
     ap.add_argument("--baseline", type=int, default=240, help="record: seconds of healthy traffic before the fault")
+    ap.add_argument("--allow-unhealthy-baseline", action="store_true",
+                    help="record: inject and run cctl even if the app isn't healthy first (debugging only; "
+                         "the run is still left out of scoring)")
     ap.add_argument("--warmup-max", type=int, default=480, help="record: max seconds to wait for the symptom")
     ap.add_argument("--cctl-timeout", type=int, default=1200)
     ap.add_argument("--port", type=int, help="emulate: emulator port (default: a free one)")

@@ -342,3 +342,119 @@ class TestLeftovers:
         sqs = boto3.client("sqs", region_name="us-east-1")
         sqs.create_queue(QueueName="q", tags={"project": "cctl-evalset", "eval_run": "r1"})
         assert len(evalset.tagged_leftovers("r1")) == 1
+
+
+class TestLineEndings:
+    """A Windows checkout (core.autocrlf=true) must deploy the same bytes as Linux."""
+
+    def test_gitattributes_forces_lf(self):
+        text = (EVALSET / ".gitattributes").read_text(encoding="utf-8")
+        assert "eol=lf" in text
+
+    def test_copy_app_writes_lf(self, tmp_path, monkeypatch):
+        apps = tmp_path / "apps"
+        shutil_src = apps / "demo" / "src"
+        shutil_src.mkdir(parents=True)
+        (shutil_src / "worker.sh").write_bytes(b"#!/bin/bash\r\nset -euo pipefail\r\necho ok\r\n")
+        (apps / "demo" / "main.tf").write_bytes(b'resource "x" "y" {\r\n  a = 1\r\n}\r\n')
+        (apps / "demo" / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        monkeypatch.setattr(catalog, "APPS", apps)
+        out = catalog.copy_app("demo", tmp_path / "iac")
+        assert b"\r" not in (out / "src" / "worker.sh").read_bytes()
+        assert b"\r" not in (out / "main.tf").read_bytes()
+        assert (out / "logo.png").read_bytes() == b"\x89PNG\r\n\x1a\n"  # binary left alone
+
+    def test_repo_apps_have_no_crlf(self):
+        bad = [str(p) for p in (EVALSET / "apps").rglob("*")
+               if p.is_file() and p.suffix in catalog.TEXT_SUFFIXES and b"\r\n" in p.read_bytes()]
+        assert not bad
+
+
+class TestDeployedNameLocalizes:
+    """Naming the deployed resource (cctl-ev-p03-mz13-enrich) localizes it as well as
+    the IaC address does. From the first live recording, where p03 was marked
+    not_localized for exactly this."""
+
+    LIVE_P03 = ("Terraform's UpdateFunctionConfiguration at 2026-12-03T17:47:24Z reduced cctl-ev-p03-mz13-enrich "
+                "timeout from 30s to 3s. With PER_RECORD_MS=100, only ~30 records fit in 3s. Files with >30 "
+                "records time out (Sandbox.Timedout); small files succeed.")
+
+    def test_deployed_names_read_from_terraform(self):
+        assert catalog.deployed_names(["aws_lambda_function.enrich"], "pipeline") == ["enrich"]
+        assert catalog.deployed_names(["aws_iam_role.worker"], "orders") == ["worker-role"]
+
+    def test_live_p03_answer_is_localized(self):
+        f = BY_ID["p03"]
+        res = {"root_cause": self.LIVE_P03, "confidence": "MEDIUM"}
+        for meta in ({"prefix": "cctl-ev-p03-mz13", "app": "pipeline"}, {}):
+            r = score.score_one(f.data, res, meta, _peers(f))
+            assert r["localized_ok"] is True, meta
+            assert "not_localized" not in r["classes"]
+
+    def test_a_different_resource_is_not_localized(self):
+        f = BY_ID["p03"]
+        res = {"root_cause": "The timeout on cctl-ev-p03-mz13-enrich-role was cut to 3s.", "confidence": "MEDIUM"}
+        r = score.score_one(f.data, res, {"prefix": "cctl-ev-p03-mz13", "app": "pipeline"}, _peers(f))
+        assert r["localized_ok"] is False and "not_localized" in r["classes"]
+
+
+class TestInvalidBaseline:
+    """A recording made on an app that was broken before the fault is listed, never scored."""
+
+    def _runs(self, tmp_path):
+        import json as _json
+        runs = tmp_path / "runs"
+        for fid, healthy in (("o01", True), ("w02", False)):
+            d = runs / fid
+            d.mkdir(parents=True)
+            f = BY_ID[fid]
+            (d / "live.json").write_text(_json.dumps(_perfect(f)))
+            (d / "live.meta.json").write_text(_json.dumps({"prefix": f"cctl-ev-{fid}-ab12", "baseline_healthy": healthy,
+                                                         "wall_seconds": 200}))
+        return runs
+
+    def test_collect_marks_invalid_and_aggregate_leaves_it_out(self, tmp_path):
+        rows = score.collect(self._runs(tmp_path))
+        by = {r["fault"]: r for r in rows}
+        assert by["w02"]["verdict"] == "INVALID" and by["o01"]["verdict"] == "PASS"
+        agg = score.aggregate(rows)
+        assert agg["all"]["faults"] == 1 and agg["invalid"] == {"w02": "baseline_unhealthy"}
+        md = score.report_md(rows, agg)
+        assert "w02 (baseline_unhealthy)" in md and "| INVALID |" in md
+
+    def test_invalid_json_also_counts(self, tmp_path):
+        runs = self._runs(tmp_path)
+        (runs / "o01" / "invalid.json").write_text('{"reason": "baseline_unhealthy"}')
+        assert all(r["verdict"] == "INVALID" for r in score.collect(runs))
+
+    def test_record_stops_before_injecting(self, tmp_path, monkeypatch):
+        import types
+        import evalset
+        monkeypatch.setattr(evalset, "RUNS", tmp_path / "runs")
+        calls = []
+
+        class Drv:
+            def __init__(self, *a): pass
+            def reset(self): pass
+            def start(self): pass
+            def stop(self): pass
+            def mark(self): calls.append("mark")
+            def healthy(self): return False, {"running_tasks": 0}
+            def summary(self): return {}
+            def act(self, *a): calls.append("act")
+
+        monkeypatch.setattr(evalset, "tf", lambda root, *args, **kw: calls.append(args[0]) or "")
+        monkeypatch.setattr(evalset, "tf_outputs", lambda root: {})
+        monkeypatch.setattr(evalset, "get_driver", lambda app: Drv)
+        monkeypatch.setattr(evalset.time, "sleep", lambda s: None)
+        monkeypatch.setattr(evalset, "destroy", lambda *a: calls.append("destroy"))
+        monkeypatch.setattr(evalset, "run_cctl", lambda *a: calls.append("cctl") or {})
+        monkeypatch.setattr(evalset, "cctl_exe", lambda: "cloudctl")
+        monkeypatch.setattr(evalset.catalog, "apply_edits", lambda *a: calls.append("inject") or [])
+        a = types.SimpleNamespace(force=False, baseline=0, warmup_max=0, cctl_timeout=1, no_sweep=True, keep=False,
+                                  allow_unhealthy_baseline=False)
+        evalset.record_one(BY_ID["w02"], a)
+        d = tmp_path / "runs" / "w02"
+        assert (d / "invalid.json").exists() and not (d / "done.json").exists()
+        assert "inject" not in calls and "cctl" not in calls and "destroy" in calls
+        assert evalset.baseline_invalid("w02") == "baseline_unhealthy"
