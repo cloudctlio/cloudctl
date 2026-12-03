@@ -458,6 +458,37 @@ def _ground_remediation(d: dict, fix: Optional[dict], iac_root: Optional[str], a
                                                   "replaced_with_iac_step", "target")}
 
 
+def _spg_pass(d: dict, iac_root: str, issue: str) -> dict | None:
+    """The Setting Provenance Graph pass (first version, opt-in): set
+    CLOUDCTL_SPG_BASELINE to the healthy IaC (a git revision of the IaC repo
+    or a directory). It links the diagnosis to the settings that changed or
+    drifted, checks each claim and compiles a fix at the owning line. Never
+    fails the debug run."""
+    import os as _os_spg  # noqa: PLC0415
+    baseline = _os_spg.environ.get("CLOUDCTL_SPG_BASELINE", "").strip()
+    if not baseline:
+        return None
+    try:
+        from cloudctl.debug.spg import analyze  # noqa: PLC0415
+        from cloudctl.debug.spg.live import from_diff_first  # noqa: PLC0415
+        from cloudctl.debug.spg.signatures import SignatureModel  # noqa: PLC0415
+        df = d.get("diff_first") or {}
+
+        def addr(item_key: str) -> str:
+            for it in df.get("drift") or []:
+                if it.get("resource_key") == item_key and it.get("resource_type", "").count("_") and it.get("resource_name"):
+                    return f"{it['resource_type']}.{it['resource_name']}"
+            return item_key
+        drift = from_diff_first(df.get("drift") or [], addr)
+        text = " ".join([str(d.get("root_cause") or "")] + [str(e) for e in d.get("evidence") or []])
+        sig_path = _os_spg.environ.get("CLOUDCTL_SPG_SIGNATURES", "")
+        sig = SignatureModel.load(sig_path) if sig_path else None
+        res = analyze(iac_root, text, issue or "", baseline=baseline, drift=drift, signatures=sig)
+        return res.to_dict()
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
 def _iac_fix(diagnosis: dict, iac_dir: str, account: Optional[str], region: Optional[str],
             deadline: Optional[float] = None) -> dict:
     from cloudctl.debug.iac_fix import suggest_fix  # noqa: PLC0415
@@ -658,6 +689,10 @@ def debug_issue(
             if fix.get("resource") and d.get("deployment_source") in (None, "", "unknown", "manual"):
                 d["deployment_source"] = fix.get("kind")
                 d["iac_file_hint"] = f"{fix.get('file')}:{fix.get('lines')} ({fix.get('resource')})"
+        if iac_root and d.get("root_cause"):
+            spg = _spg_pass(d, iac_root, issue)
+            if spg is not None:
+                d["spg"] = spg
         if d.get("root_cause"):
             _ground_remediation(d, fix, iac_root, all_fetched)
 

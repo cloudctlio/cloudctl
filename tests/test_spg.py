@@ -1,0 +1,259 @@
+"""Setting Provenance Graph: adapters for every IaC tool, change history for
+every cloud, the claim ledger, the fix compiler and the engine end to end.
+All offline: fixtures only, no cloud account, no IaC binary."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from spg_fixtures import proj  # noqa: E402
+
+from cloudctl.debug.spg import adapters as ad  # noqa: E402
+from cloudctl.debug.spg import analyze, history, live, refgraph  # noqa: E402
+from cloudctl.debug.spg.adapters.aws import CloudFormationAdapter  # noqa: E402
+from cloudctl.debug.spg.adapters.azure import BicepAdapter  # noqa: E402
+from cloudctl.debug.spg.adapters.gcp import DeploymentManagerAdapter  # noqa: E402
+from cloudctl.debug.spg.adapters.k8s import KubernetesResourceAdapter  # noqa: E402
+from cloudctl.debug.spg.adapters.pulumi import PulumiAdapter  # noqa: E402
+from cloudctl.debug.spg.adapters.terraform import parse_state  # noqa: E402
+from cloudctl.debug.spg.ledger import link_text, propose_claims  # noqa: E402
+from cloudctl.debug.spg.model import IAC_CHANGE, OUT_OF_BAND, VERIFIED, Delta  # noqa: E402
+from cloudctl.debug.spg.signatures import SignatureModel, setting_kind  # noqa: E402
+from cloudctl.debug.spg.source_diff import diff_sources  # noqa: E402
+
+
+def _write(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return root
+
+
+EXPECT_TOOL = {"cloudformation": "cloudformation", "sam": "sam", "cdk": "cdk", "pulumi": "pulumi",
+               "pulumi-yaml": "pulumi", "bicep": "bicep", "arm": "arm", "deployment-manager": "deployment-manager",
+               "config-connector": "kubernetes-cloud-resources", "aso": "kubernetes-cloud-resources",
+               "ack": "kubernetes-cloud-resources", "terraform-gcp": "terraform", "opentofu": "opentofu"}
+EXPECT_ADDR = {"config-connector": "SQLInstance/orders-db", "aso": "Redis/orders-cache", "ack": "Function/orders-api"}
+EXPECT_SETTING = {"arm": "sku.capacity", "config-connector": "settings.tier", "aso": "sku.capacity"}
+
+
+@pytest.mark.parametrize("name", sorted(EXPECT_TOOL))
+def test_every_tool_finds_the_changed_setting(tmp_path, name):
+    before, after, addr, setting = proj()[name]
+    b, a = _write(tmp_path / "b", before), _write(tmp_path / "a", after)
+    assert EXPECT_TOOL[name] in [x.tool for x in ad.detect(a)]
+    deltas, notes, _ = diff_sources(a, b)
+    assert len(deltas) == 1, (deltas, notes)
+    d = deltas[0]
+    assert d.address == EXPECT_ADDR.get(name, addr)
+    assert d.setting == EXPECT_SETTING.get(name, setting)
+    assert d.introduced_by == IAC_CHANGE and d.tool == EXPECT_TOOL[name]
+    assert d.before != d.after
+
+
+def test_unchanged_tree_has_no_changes(tmp_path):
+    before, _, _, _ = proj()["cloudformation"]
+    assert diff_sources(_write(tmp_path / "a", before), _write(tmp_path / "b", before))[0] == []
+
+
+def test_realigned_lines_are_not_changes(tmp_path):
+    tf = 'resource "aws_sqs_queue" "q" {\n  name = "a"\n  delay_seconds = 0\n}\n'
+    tf2 = tf.replace("  name = \"a\"", "  name          = \"a\"")
+    assert diff_sources(_write(tmp_path / "a", {"m.tf": tf2}), _write(tmp_path / "b", {"m.tf": tf}))[0] == []
+
+
+def test_variable_default_lists_its_readers(tmp_path):
+    v = 'variable "conc" {\n  default = -1\n}\n'
+    r = 'resource "aws_lambda_function" "w" {\n  reserved_concurrent_executions = var.conc\n}\n'
+    b = _write(tmp_path / "b", {"v.tf": v, "r.tf": r})
+    a = _write(tmp_path / "a", {"v.tf": v.replace("-1", "1"), "r.tf": r})
+    (d,) = diff_sources(a, b)[0]
+    assert d.address == "var.conc" and d.resources == ["aws_lambda_function.w"]
+
+
+def test_removed_block_is_one_change(tmp_path):
+    tf = ('resource "aws_iam_role_policy" "p" {\n  policy = jsonencode({\n    Statement = [\n      {\n'
+          '        Sid    = "A"\n        Action = ["s3:GetObject"]\n      },\n      {\n        Sid    = "B"\n'
+          '        Action = ["sns:Publish"]\n      },\n    ]\n  })\n}\n')
+    gone = tf.replace('      {\n        Sid    = "B"\n        Action = ["sns:Publish"]\n      },\n', "")
+    ds = diff_sources(_write(tmp_path / "a", {"p.tf": gone}), _write(tmp_path / "b", {"p.tf": tf}))[0]
+    assert len(ds) == 1 and ds[0].after is None and "sns:Publish" in ds[0].before
+
+
+# ── state: which live resource each declaration owns ──────────────────────────
+
+def test_terraform_state_v4_and_show_json():
+    v4 = {"version": 4, "resources": [{"mode": "managed", "type": "aws_sqs_queue", "name": "q",
+                                        "instances": [{"attributes": {"arn": "arn:aws:sqs:us-east-1:1:q", "id": "u"}}]}]}
+    (r,) = parse_state(v4)
+    assert r.address == "aws_sqs_queue.q" and r.cloud == "aws" and "arn:aws:sqs:us-east-1:1:q" in r.ids
+    show = {"values": {"root_module": {"resources": [{"address": "google_storage_bucket.b", "mode": "managed",
+                                                       "type": "google_storage_bucket", "name": "b",
+                                                       "values": {"self_link": "https://x/b", "name": "b"}}]}}}
+    (g,) = parse_state(show, "opentofu")
+    assert g.cloud == "gcp" and g.tool == "opentofu"
+
+
+@pytest.mark.parametrize("adapter,payload,addr,cloud", [
+    (CloudFormationAdapter(), {"StackResources": [{"LogicalResourceId": "Api", "PhysicalResourceId": "fn-1",
+                                                   "ResourceType": "AWS::Lambda::Function"}]}, "Api", "aws"),
+    (PulumiAdapter(), {"deployment": {"resources": [{"urn": "urn:pulumi:dev::o::aws:sqs/queue:Queue::orders",
+                                                     "type": "aws:sqs/queue:Queue", "id": "q-1"}]}}, "orders", "aws"),
+    (PulumiAdapter(), {"deployment": {"resources": [{"urn": "urn:pulumi:dev::o::azure-native:storage:StorageAccount::sa",
+                                                     "type": "azure-native:storage:StorageAccount", "id": "/subs/x/sa"}]}}, "sa", "azure"),
+    (BicepAdapter(), {"value": [{"properties": {"targetResource": {"id": "/subscriptions/s/rg/x/providers/Microsoft.Storage/storageAccounts/ordersstore",
+                                                                    "resourceType": "Microsoft.Storage/storageAccounts"}}}]}, "ordersstore", "azure"),
+    (DeploymentManagerAdapter(), [{"name": "orders-vm", "type": "compute.v1.instance", "url": "https://x/orders-vm"}], "orders-vm", "gcp"),
+    (KubernetesResourceAdapter(), {"items": [{"apiVersion": "sql.cnrm.cloud.google.com/v1beta1", "kind": "SQLInstance",
+                                              "metadata": {"name": "orders-db"}, "status": {"selfLink": "https://x/db"}}]},
+     "SQLInstance/orders-db", "gcp"),
+])
+def test_state_parsers(tmp_path, adapter, payload, addr, cloud):
+    p = tmp_path / "state.json"
+    p.write_text(json.dumps(payload))
+    (r,) = adapter.state(tmp_path, [p])
+    assert r.address == addr and r.cloud == cloud and r.ids
+
+
+# ── live drift and change history, every cloud ────────────────────────────────
+
+def test_drift_from_declared_and_live():
+    ds = live.drift_deltas({"aws_lambda_function.n": {"environment": {"variables": {"TABLE": "orders"}}, "timeout": 10}},
+                           {"aws_lambda_function.n": {"environment": {"variables": {"TABLE": "x"}}, "timeout": "10",
+                                                      "memory": 128}})
+    assert [(d.setting, d.after, d.introduced_by) for d in ds] == [("environment.variables.TABLE", "x", OUT_OF_BAND)]
+    assert live.drift_deltas({"aws_route.r": {"cidr": "0.0.0.0/0"}}, {"aws_route.r": None})[0].setting == "(resource)"
+
+
+def test_drift_from_diff_first_skips_monitors():
+    items = [{"resource_key": "k", "fields": [{"field": "Enabled", "expected": True, "live": False}],
+              "changed_by": "alice", "route": "manual"},
+             {"resource_key": "alarm", "fields": [{"field": "Threshold", "expected": 1, "live": 9}], "observer": True}]
+    (d,) = live.from_diff_first(items)
+    assert d.setting == "Enabled" and d.actor == "alice" and d.introduced_by == OUT_OF_BAND
+
+
+@pytest.mark.parametrize("ua,tool", [
+    ("APN/1.0 HashiCorp/1.0 Terraform/1.10.5 (+https://www.terraform.io) terraform-provider-aws/5.80", "terraform"),
+    ("OpenTofu/1.8.0 terraform-provider-aws/5.80", "opentofu"),
+    ("aws-sdk-js/2 cloudformation.amazonaws.com", "cloudformation"),
+    ("pulumi-resource-aws/6.0 Pulumi/3.140", "pulumi"),
+    ("aws-cli/2.17 Python/3.12", "cli"),
+    ("Mozilla/5.0 (Windows NT 10.0)", "console"),
+    ("google-cloud-sdk gcloud/495", "cli"),
+    ("cnrm-controller-manager/1.120", "config-connector"),
+])
+def test_classify_agent(ua, tool):
+    assert history.classify_agent(ua) == tool
+
+
+def test_history_normalizers():
+    aws = history.from_aws([{"eventTime": "2026-12-03T10:00:00Z", "eventName": "UpdateFunctionConfiguration",
+                             "userIdentity": {"arn": "arn:aws:iam::1:user/alice"}, "userAgent": "aws-cli/2",
+                             "resources": [{"ARN": "arn:aws:lambda:us-east-1:1:function:n"}]}])
+    assert aws[0].agent == "cli" and not aws[0].by_iac
+    az = history.from_azure([
+        {"operationName": {"value": "Microsoft.Resources/deployments/write"}, "correlationId": "c1",
+         "eventTimestamp": "t", "resourceId": "/d", "caller": "ci"},
+        {"operationName": {"value": "Microsoft.Storage/storageAccounts/write"}, "correlationId": "c1",
+         "eventTimestamp": "t", "resourceId": "/sa", "caller": "ci"},
+        {"operationName": {"value": "Microsoft.Storage/storageAccounts/write"}, "correlationId": "c2",
+         "eventTimestamp": "t", "resourceId": "/sa", "caller": "bob", "claims": {"appid": "c44b4083-3bb0-49c1-b47d-974e53cbdf3c"},
+         "httpRequest": {"clientRequestId": "Azure Portal"}}])
+    assert [e.agent for e in az if e.resource == "/sa"] == ["azure-deployment", "console"]
+    gcp = history.from_gcp([{"timestamp": "t", "protoPayload": {
+        "methodName": "cloudsql.instances.update", "resourceName": "projects/p/instances/orders-db",
+        "authenticationInfo": {"principalEmail": "bob@x.com"},
+        "requestMetadata": {"callerSuppliedUserAgent": "google-cloud-sdk gcloud/495"}}}])
+    assert gcp[0].agent == "cli" and gcp[0].resource.endswith("orders-db")
+    d = Delta("SQLInstance/orders-db", "settings.tier", "a", "b", OUT_OF_BAND)
+    history.attach([d], gcp, lambda a: [refgraph.short_name(a)])
+    assert d.when == "t" and "bob@x.com" in d.actor
+
+
+# ── ledger, kernel, fix compiler ─────────────────────────────────────────────
+
+def _orders(tmp_path):
+    lam = ('resource "aws_sqs_queue" "orders" {\n  name = "orders"\n}\n'
+           'resource "aws_lambda_function" "api" {\n  timeout = 10\n  environment {\n    variables = {\n'
+           '      QUEUE_URL = aws_sqs_queue.orders.url\n    }\n  }\n}\n')
+    bad = lam.replace("      QUEUE_URL = aws_sqs_queue.orders.url\n",
+                      '      QUEUE_URL      = "https://sqs/orders-v2"\n      CACHE_ENDPOINT = "redis://127.0.0.1:6379"\n')
+    return _write(tmp_path / "b", {"main.tf": lam}), _write(tmp_path / "a", {"main.tf": bad})
+
+
+def test_linker_names_the_change_and_sets_aside_what_the_diagnosis_calls_harmless(tmp_path):
+    b, a = _orders(tmp_path)
+    deltas = diff_sources(a, b)[0]
+    text = ("The api Lambda's QUEUE_URL now points at orders-v2, which doesn't exist. "
+            "The redis 127.0.0.1:6379 cache errors are harmless.")
+    claims, harmless = propose_claims(text, deltas)
+    assert [c.statement.split(":")[0] for c in claims] == ["aws_lambda_function.api environment.variables.QUEUE_URL"]
+    assert [d.setting for d in harmless] == ["environment.variables.CACHE_ENDPOINT"]
+    assert link_text(text, deltas)[0][1] > 3
+
+
+def test_engine_reverts_only_the_blamed_setting(tmp_path):
+    b, a = _orders(tmp_path)
+    r = analyze(a, "QUEUE_URL points at orders-v2, a queue that doesn't exist. Cache errors are harmless.",
+                "POST /orders returns 500", baseline=b)
+    (fx,) = r.fixes
+    assert fx.direction == "revert_change" and fx.resource == "aws_lambda_function.api"
+    assert "+      QUEUE_URL = aws_sqs_queue.orders.url" in fx.patch
+    assert "CACHE_ENDPOINT" not in "".join(x for x in fx.patch.splitlines() if x.startswith(("+", "-")) and not x.startswith(("+++", "---")))
+
+
+def test_engine_reapplies_drift_and_leaves_source_alone(tmp_path):
+    b, a = _orders(tmp_path)
+    drift = [Delta("aws_sqs_queue.orders", "(resource)", "exists", None, OUT_OF_BAND, source="live drift")]
+    r = analyze(b, "The orders queue was deleted outside Terraform.", "orders stay pending", baseline=b, drift=drift)
+    (fx,) = r.fixes
+    assert fx.direction == "reapply_iac" and fx.patch == "" and any("apply" in c for c in fx.commands)
+    assert fx.owner and fx.owner.file == "main.tf"
+
+
+def test_timing_refutes_a_change_after_the_symptom(tmp_path):
+    b, _ = _orders(tmp_path)
+    late = Delta("aws_lambda_function.api", "timeout", 10, 1, OUT_OF_BAND, when="2026-12-03T10:30:00Z")
+    r = analyze(b, "The api timeout was lowered to 1.", "errors", baseline=b, drift=[late], onset="2026-12-03T10:00:00Z")
+    assert r.verdicts and r.verdicts[0].status != VERIFIED and not r.fixes
+
+
+def test_healthy_system_gets_no_fix(tmp_path):
+    b, _ = _orders(tmp_path)
+    r = analyze(b, "No fault found.", "all good", baseline=b)
+    assert not r.claims and not r.fixes
+
+
+def test_reference_graph_hops(tmp_path):
+    b, _ = _orders(tmp_path)
+    adapters = ad.detect(b)
+    from cloudctl.debug.spg.source_diff import read_tree
+    g = refgraph.edges(refgraph.declarations(adapters, read_tree(b, adapters)))
+    assert refgraph.hops(g, ["aws_lambda_function.api"], "aws_sqs_queue.orders") == 1
+
+
+# ── signatures ───────────────────────────────────────────────────────────────
+
+def test_setting_kind():
+    assert setting_kind("policy.Statement.Action") == "permission"
+    assert setting_kind("timeout") == "timeout"
+    assert setting_kind("default_route_settings.throttling_rate_limit") == "throttling"
+    assert setting_kind("from_port") == "network"
+
+
+def test_signature_model_learns_and_round_trips(tmp_path):
+    m = SignatureModel()
+    for _ in range(3):
+        m.observe("permission", "AccessDenied: not authorized to perform dynamodb:PutItem")
+        m.observe("timeout", "Task timed out after 3.00 seconds")
+    assert m.agrees("User is not authorized to perform sqs:SendMessage (AccessDenied)", "permission") is True
+    assert m.agrees("User is not authorized to perform sqs:SendMessage (AccessDenied)", "timeout") is False
+    assert m.agrees("completely unrelated words", "permission") is None
+    m.save(tmp_path / "s.json")
+    assert SignatureModel.load(tmp_path / "s.json").to_dict() == m.to_dict()
