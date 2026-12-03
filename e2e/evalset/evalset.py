@@ -285,6 +285,10 @@ def record_one(f: catalog.Fault, a) -> None:
         out = tf_outputs(iac)
         log(f"{f.id}: deployed {prefix} in {meta['deploy_s']} s; baseline traffic for {a.baseline} s")
         drv = get_driver(f.app)(out, REGION, f.load, prefix)
+        ready, rfacts = drv.wait_ready()
+        meta["ready"] = {"ok": ready, **rfacts}
+        if rfacts:
+            log(f"{f.id}: app ready={ready} {json.dumps(rfacts, default=str)}")
         drv.reset()
         drv.start()
         time.sleep(a.baseline)
@@ -294,10 +298,16 @@ def record_one(f: catalog.Fault, a) -> None:
             ok, facts = drv.healthy()
         meta["baseline_healthy"], meta["baseline"] = ok, facts
         log(f"{f.id}: baseline {'healthy' if ok else 'NOT healthy'}: {json.dumps(facts, default=str)[:200]}")
+        if not ok:
+            try:
+                meta["baseline_diagnosis"] = drv.diagnose()
+            except Exception as exc:  # noqa: BLE001
+                meta["baseline_diagnosis"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+            log(f"{f.id}: why: {json.dumps(meta['baseline_diagnosis'], default=str)[:1500]}")
         if not ok and not getattr(a, "allow_unhealthy_baseline", False):
             # The app was already broken before the fault went in, so whatever cctl finds is
             # not about the fault. Don't inject, don't spend a cctl run, don't score it.
-            raise BaselineUnhealthy(facts)
+            raise BaselineUnhealthy({**facts, "diagnosis": meta.get("baseline_diagnosis")})
 
         originals: list = []
         meta["phases"] = []

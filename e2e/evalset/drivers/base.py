@@ -27,6 +27,16 @@ class Driver:
             self._clients[service] = boto3.client(service, region_name=self.region)
         return self._clients[service]
 
+    # ── readiness and diagnosis ──
+    def wait_ready(self, timeout_s: float = 300) -> tuple[bool, dict]:
+        """Block until the app can take traffic (e.g. its tasks are running). Sending
+        traffic before that builds a backlog the baseline then measures as unhealthy."""
+        return True, {}
+
+    def diagnose(self) -> dict:
+        """Facts that explain an unhealthy baseline, gathered before the stack is destroyed."""
+        return {}
+
     # ── traffic ──
     def rate_per_s(self) -> float:
         raise NotImplementedError
