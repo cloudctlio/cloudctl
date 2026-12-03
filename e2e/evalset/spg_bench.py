@@ -116,6 +116,32 @@ def score_today(fault, t: dict) -> dict:
     return {"target": covered / len(gts), "pass": covered == len(gts)}
 
 
+def patches_apply(r, inj: Path, base: Path, tmp: Path) -> dict | None:
+    """Apply every source patch in turn, as a user would, on a fresh copy.
+    applies: git apply took them all; restores: each patched file now reads
+    as it did at the baseline."""
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    patches = [x.patch for x in r.fixes if x.patch]
+    if not patches:
+        return None
+    work = tmp / "apply"
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(inj, work)
+    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    ok, touched = True, set()
+    for i, pt in enumerate(patches):
+        pf = tmp / f"fix{i}.diff"
+        pf.write_text(pt, encoding="utf-8")
+        touched |= {ln[6:].strip() for ln in pt.splitlines() if ln.startswith("+++ b/")}
+        if subprocess.run(["git", "apply", str(pf)], cwd=work, capture_output=True).returncode:
+            ok = False
+            break
+    same = ok and all((work / t).read_text(encoding="utf-8") == (base / t).read_text(encoding="utf-8")
+                      for t in touched if (base / t).exists())
+    return {"applies": ok, "restores": same}
+
+
 def score_spg(fault, r) -> dict:
     gts = gt_targets(fault)
     want_dir = "reapply_iac" if fault.gt.get("expect_no_iac_change") else "revert_change"
@@ -185,6 +211,7 @@ def run(out_md: Path | None, out_json: Path | None) -> dict:
                           "fixes": [{"resource": x.resource, "direction": x.direction,
                                      "at": x.owner.where() if x.owner else None} for x in r.fixes],
                           "set_aside": [n.split(": ", 1)[1] for n in r.notes if n.startswith("set aside")],
+                          "patch": patches_apply(r, inj, base, tmp / f.id),
                           **score_spg(f, r)}
             # symptom only: where does the right change rank among everything that changed?
             allgt = set(row["gt"])
@@ -221,6 +248,9 @@ def summarize(rows: list[dict]) -> dict:
             "spg_direction": sum(bool(r["spg"]["direction"]) for r in faulty),
             "spg_pass": sum(r["spg"]["pass"] for r in faulty),
             "spg_extra": sum(bool(r["spg"]["extra"]) for r in faulty),
+            "spg_patches": sum(r["spg"]["patch"] is not None for r in faulty),
+            "spg_patches_apply": sum(bool(r["spg"]["patch"] and r["spg"]["patch"]["applies"]) for r in faulty),
+            "spg_patches_restore": sum(bool(r["spg"]["patch"] and r["spg"]["patch"]["restores"]) for r in faulty),
             "controls_clean_today": sum(r["today"]["pass"] for r in ctrl),
             "controls_clean_spg": sum(r["spg"]["pass"] for r in ctrl),
             "symptom_top1": sum(r["symptom_only"]["rank_of_right_change"] == 1 for r in faulty),
@@ -247,6 +277,8 @@ def markdown(summary: dict, rows: list[dict]) -> str:
          f"| right fix direction (revert the change vs re-apply the IaC) | model decides | model decides | {a['spg_direction']} |",
          f"| ambiguous / extra fixes | {a['today_ambiguous']} ambiguous | {a['today_named_ambiguous']} ambiguous | {a['spg_extra']} with an extra fix |",
          f"| controls with no fix (of {a['controls']}) | {a['controls_clean_today']} | - | {a['controls_clean_spg']} |",
+         f"| source patches that apply with git apply, in turn | - | - | {a['spg_patches_apply']}/{a['spg_patches']} |",
+         f"| ... that leave the patched file as it was at the baseline | - | - | {a['spg_patches_restore']}/{a['spg_patches']} |",
          "", "Held-out app (pipeline) only:", "",
          f"- today {summary['holdout']['today_target']:.1f}/{summary['holdout']['faults']}, today named {summary['holdout']['today_named_target']:.1f}/{summary['holdout']['faults']}, SPG {summary['holdout']['spg_target']:.1f}/{summary['holdout']['faults']} right resource; SPG full pass {summary['holdout']['spg_pass']}",
          "", "Symptom only (no diagnosis): rank of the right change among everything that changed:", "",
@@ -261,6 +293,11 @@ def markdown(summary: dict, rows: list[dict]) -> str:
          "- Out-of-band drift is written out from the driver action, not read from a live account.",
          "- Signatures are learned from the tune split's symptom text, standing in for captured error logs.",
          "- What needs laptop recordings: the same comparison on real model diagnoses, real drift reads, and real error text.",
+         "- A patch that leaves the file unlike the baseline is not wrong by itself: the engine keeps unrelated changes on",
+         "  purpose (a red herring, a bigger memory size). But on the DynamoDB billing faults it reverts billing_mode and",
+         "  leaves read_capacity / write_capacity = 1 behind; whether Terraform accepts that is not checked here.",
+         "- Before Dec 3 two changed settings on one block got two patches that could not both apply (found on w02's",
+         "  live diagnosis); they now go in one patch, and the apply check above was added then.",
          "", "| fault | right resource | today | today, named | SPG fix | SPG pass |", "|---|---|---|---|---|---|"]
     for r in rows:
         fx = ", ".join(f"{x['resource']} ({x['direction']})" for x in r["spg"]["fixes"]) or "none"

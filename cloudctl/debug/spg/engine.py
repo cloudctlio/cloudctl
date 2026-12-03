@@ -13,7 +13,7 @@ from pathlib import Path
 
 from cloudctl.debug.spg import adapters as ad
 from cloudctl.debug.spg import fixgen, history, ledger, live, refgraph
-from cloudctl.debug.spg.model import VERIFIED, Delta, SPGResult
+from cloudctl.debug.spg.model import IAC_CHANGE, VERIFIED, Delta, SPGResult
 from cloudctl.debug.spg.signatures import SignatureModel
 from cloudctl.debug.spg.source_diff import diff_sources, read_git, read_tree
 
@@ -79,12 +79,21 @@ def analyze(iac_root: str | Path, diagnosis_text: str = "", symptom: str = "", b
     claims, harmless = ledger.propose_claims(diagnosis_text or symptom, deltas, rtypes=rtypes)
     kernel = ledger.Kernel(deltas, graph, signatures, onset, ledger.entry_points(text, decls), decls)
     res.claims = claims
+    proven = []
     for c in claims:
         v = kernel.check(c, text, harmless)
         res.verdicts.append(v)
         if v.status == VERIFIED:
-            d = kernel.by_id[c.delta_ids[0]]
-            res.fixes.append(fixgen.compile_fix(c, d, _adapter_for(adapters, new_files, d), old_files, new_files))
+            proven.append((c, kernel.by_id[c.delta_ids[0]]))
+    done: set[tuple] = set()
+    for c, d in proven:
+        # one source fix per block and file, so the patch applies as one edit
+        key = (d.address, d.file) if d.introduced_by == IAC_CHANGE and d.file else (d.id,)
+        if key in done:
+            continue
+        done.add(key)
+        also = [x for _, x in proven if x is not d and (x.address, x.file) == key]
+        res.fixes.append(fixgen.compile_fix(c, d, _adapter_for(adapters, new_files, d), old_files, new_files, also))
     named = {i for c in claims for i in c.delta_ids} | {d.id for d in harmless}
     res.unexplained = [d.short() for d in deltas if d.id not in named]
     for d in harmless:

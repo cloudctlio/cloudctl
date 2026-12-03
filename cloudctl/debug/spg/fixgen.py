@@ -21,9 +21,13 @@ def _owned(adapter, rel: str, text: str, n: int, address: str, setting: str) -> 
     return s == setting or s.startswith(setting + ".") or s.startswith(setting + "[") or setting.startswith(s + ".") and not s == ""
 
 
-def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting: str) -> tuple[str, int | None]:
-    """A unified diff (a/ b/ paths) that puts back the old lines of one
-    setting and nothing else, and the first line it touches."""
+def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting) -> tuple[str, int | None]:
+    """A unified diff (a/ b/ paths) that puts back the old lines of the
+    given setting(s) of one address and nothing else, and the first line it
+    touches. Several settings of one block go in one patch, so the patch
+    applies as a whole."""
+    settings = [setting] if isinstance(setting, str) else list(setting)
+    owned = lambda txt, n: any(_owned(adapter, rel, txt, n, address, st) for st in settings)  # noqa: E731
     a, b = old.split("\n"), new.split("\n")
     sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
     out = list(b)
@@ -32,8 +36,8 @@ def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting: s
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
-        old_own = [i for i in range(i1, i2) if _owned(adapter, rel, old, i + 1, address, setting)]
-        new_own = [j for j in range(j1, j2) if _owned(adapter, rel, new, j + 1, address, setting)]
+        old_own = [i for i in range(i1, i2) if owned(old, i + 1)]
+        new_own = [j for j in range(j1, j2) if owned(new, j + 1)]
         if not old_own and not new_own:
             continue
         kept = [b[j] for j in range(j1, j2) if j not in new_own]
@@ -51,21 +55,34 @@ def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting: s
         first = first or (j1 + 1)
     if first is None:
         return "", None
-    diff = difflib.unified_diff([x + "\n" for x in b], [x + "\n" for x in out], f"a/{rel}", f"b/{rel}", n=2)
+    diff = difflib.unified_diff(_lines(b), _lines(out), f"a/{rel}", f"b/{rel}", n=2)
     return "".join(diff), first
 
 
-def compile_fix(claim, delta, adapter, old_files: dict[str, str], new_files: dict[str, str]) -> FixPlan:
+def _lines(xs: list[str]) -> list[str]:
+    """Lines of a text split on newlines, as diff lines: the empty piece
+    after a final newline is not a line of its own."""
+    if xs and xs[-1] == "":
+        return [x + "\n" for x in xs[:-1]]
+    return [x + "\n" for x in xs]
+
+
+def compile_fix(claim, delta, adapter, old_files: dict[str, str], new_files: dict[str, str],
+                also: list | None = None) -> FixPlan:
+    """`also`: other verified source changes on the same address and file;
+    they go in the same patch, so the fix applies as one edit."""
     resource = delta.resources[0] if delta.resources else delta.address
     if delta.introduced_by == IAC_CHANGE and delta.file and adapter is not None:
+        group = [delta] + [x for x in (also or []) if x.address == delta.address and x.file == delta.file]
         patch, line = revert_patch(adapter, delta.file, old_files.get(delta.file, ""),
-                                   new_files.get(delta.file, ""), delta.address, delta.setting)
-        owner = Owner(adapter.tool, delta.address, delta.file, line or delta.line, delta.end_line,
+                                   new_files.get(delta.file, ""), delta.address, [x.setting for x in group])
+        ends = [x.end_line for x in group if x.end_line]
+        owner = Owner(adapter.tool, delta.address, delta.file, line or delta.line, max(ends) if ends else delta.end_line,
                       how="the source line that changed")
         via = "" if delta.address == resource else f" ({delta.address}, read by {resource})"
+        what = ", ".join(f"{x.setting} ({_short(x.after)} -> {_short(x.before)})" for x in group)
         return FixPlan(claim.id, "revert_change", resource, owner,
-                       f"Put back {delta.setting} on {delta.address}{via} as it was before the change "
-                       f"({_short(delta.after)} -> {_short(delta.before)}).",
+                       f"Put back {what} on {delta.address}{via} as it was before the change.",
                        patch=patch, commands=adapter.reapply(resource) if hasattr(adapter, "reapply") else [],
                        alternative="If the new value was intended, fix what it points at instead.")
     if delta.introduced_by == OUT_OF_BAND:

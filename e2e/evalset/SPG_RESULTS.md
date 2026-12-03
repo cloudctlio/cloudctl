@@ -15,6 +15,8 @@ which the live agent often supplies; it is an upper bound for today, not a fair 
 | right fix direction (revert the change vs re-apply the IaC) | model decides | model decides | 27 |
 | ambiguous / extra fixes | 0 ambiguous | 0 ambiguous | 1 with an extra fix |
 | controls with no fix (of 3) | 3 | - | 3 |
+| source patches that apply with git apply, in turn | - | - | 20/20 |
+| ... that leave the patched file as it was at the baseline | - | - | 13/20 |
 
 Held-out app (pipeline) only:
 
@@ -34,6 +36,11 @@ Symptom only (no diagnosis): rank of the right change among everything that chan
 - Out-of-band drift is written out from the driver action, not read from a live account.
 - Signatures are learned from the tune split's symptom text, standing in for captured error logs.
 - What needs laptop recordings: the same comparison on real model diagnoses, real drift reads, and real error text.
+- A patch that leaves the file unlike the baseline is not wrong by itself: the engine keeps unrelated changes on
+  purpose (a red herring, a bigger memory size). But on the DynamoDB billing faults it reverts billing_mode and
+  leaves read_capacity / write_capacity = 1 behind; whether Terraform accepts that is not checked here.
+- Before Dec 3 two changed settings on one block got two patches that could not both apply (found on w02's
+  live diagnosis); they now go in one patch, and the apply check above was added then.
 
 | fault | right resource | today | today, named | SPG fix | SPG pass |
 |---|---|---|---|---|---|
@@ -60,10 +67,10 @@ Symptom only (no diagnosis): rank of the right change among everything that chan
 | p09 | aws_s3_bucket_notification.uploads | not_localized: - | not_localized: - | aws_s3_bucket_notification.uploads (revert_change) | yes |
 | w00 | control | not_localized: - | not_localized: - | none | yes |
 | w01 | aws_iam_role_policy.task | not_localized: - | localized: aws_iam_role_policy.task | aws_iam_role_policy.execution (revert_change), aws_iam_role_policy.task (revert_change) | no |
-| w02 | aws_security_group.worker, aws_vpc_security_group_egress_rule.worker_https | not_localized: - | localized: aws_security_group.worker | aws_vpc_security_group_egress_rule.worker_https (revert_change), aws_vpc_security_group_egress_rule.worker_https (revert_change) | yes |
+| w02 | aws_security_group.worker, aws_vpc_security_group_egress_rule.worker_https | not_localized: - | localized: aws_security_group.worker | aws_vpc_security_group_egress_rule.worker_https (revert_change) | yes |
 | w03 | aws_route.internet, aws_route_table.public | not_localized: - | not_localized: - | aws_route.internet (reapply_iac) | yes |
 | w04 | aws_ecs_task_definition.worker | localized: aws_ecs_task_definition.worker | localized: aws_cloudwatch_log_group.worker | aws_ecs_task_definition.worker (revert_change) | yes |
 | w05 | aws_ecs_service.worker | not_localized: - | localized: aws_cloudwatch_log_group.worker | aws_ecs_service.worker (reapply_iac) | yes |
 | w06 | aws_sqs_queue.jobs | not_localized: - | localized: aws_sqs_queue.jobs | aws_sqs_queue.jobs (revert_change) | yes |
-| w07 | aws_dynamodb_table.results | not_localized: - | localized: aws_dynamodb_table.results | aws_dynamodb_table.results (revert_change), aws_dynamodb_table.results (revert_change) | yes |
+| w07 | aws_dynamodb_table.results | not_localized: - | localized: aws_dynamodb_table.results | aws_dynamodb_table.results (revert_change) | yes |
 | w08 | aws_cloudwatch_metric_alarm.jobs_age, aws_iam_role_policy.task | not_localized: - | localized: aws_cloudwatch_metric_alarm.jobs_age | aws_cloudwatch_metric_alarm.jobs_age (revert_change), aws_iam_role_policy.task (revert_change) | yes |

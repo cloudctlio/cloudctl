@@ -421,3 +421,25 @@ def test_predeploy_bench_threshold():
     import spg_predeploy
     s = spg_predeploy.run(None)["summary"]
     assert s["caught_high"] >= 25 and s["harmless_high"] == 0
+
+
+def test_two_settings_of_one_block_get_one_patch(tmp_path):
+    """from_port and to_port both changed: one fix whose patch applies whole."""
+    rule = ('resource "aws_security_group" "w" {{\n  name = "w"\n}}\n\n'
+            'resource "aws_vpc_security_group_egress_rule" "https" {{\n'
+            '  security_group_id = aws_security_group.w.id\n  ip_protocol       = "tcp"\n'
+            '  from_port         = {p}\n  to_port           = {p}\n}}\n')
+    base, new = tmp_path / "base", tmp_path / "new"
+    base.mkdir(), new.mkdir()
+    (base / "main.tf").write_text(rule.format(p=443), encoding="utf-8")
+    (new / "main.tf").write_text(rule.format(p=80), encoding="utf-8")
+    r = analyze(new, diagnosis_text="The egress rule allows port 80 instead of 443.", baseline=base)
+    assert len(r.fixes) == 1
+    fx = r.fixes[0]
+    assert fx.resource == "aws_vpc_security_group_egress_rule.https"
+    assert fx.patch.count("-  from_port         = 80") == 1 and fx.patch.count("+  to_port           = 443") == 1
+    import subprocess  # noqa: PLC0415
+    subprocess.run(["git", "init", "-q"], cwd=new, check=True)
+    (tmp_path / "fix.diff").write_text(fx.patch, encoding="utf-8")
+    subprocess.run(["git", "apply", str(tmp_path / "fix.diff")], cwd=new, check=True)
+    assert (new / "main.tf").read_text(encoding="utf-8") == rule.format(p=443)
