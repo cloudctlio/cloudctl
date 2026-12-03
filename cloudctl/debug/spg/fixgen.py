@@ -21,7 +21,8 @@ def _owned(adapter, rel: str, text: str, n: int, address: str, setting: str) -> 
     return s == setting or s.startswith(setting + ".") or s.startswith(setting + "[") or setting.startswith(s + ".") and not s == ""
 
 
-def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting) -> tuple[str, int | None]:
+def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting,
+                 with_text: bool = False):
     """A unified diff (a/ b/ paths) that puts back the old lines of the
     given setting(s) of one address and nothing else, and the first line it
     touches. Several settings of one block go in one patch, so the patch
@@ -54,9 +55,9 @@ def revert_patch(adapter, rel: str, old: str, new: str, address: str, setting) -
         shift += len(block) - (j2 - j1)
         first = first or (j1 + 1)
     if first is None:
-        return "", None
+        return ("", None, new) if with_text else ("", None)
     diff = difflib.unified_diff(_lines(b), _lines(out), f"a/{rel}", f"b/{rel}", n=2)
-    return "".join(diff), first
+    return ("".join(diff), first, "\n".join(out)) if with_text else ("".join(diff), first)
 
 
 def _lines(xs: list[str]) -> list[str]:
@@ -74,8 +75,9 @@ def compile_fix(claim, delta, adapter, old_files: dict[str, str], new_files: dic
     resource = delta.resources[0] if delta.resources else delta.address
     if delta.introduced_by == IAC_CHANGE and delta.file and adapter is not None:
         group = [delta] + [x for x in (also or []) if x.address == delta.address and x.file == delta.file]
-        patch, line = revert_patch(adapter, delta.file, old_files.get(delta.file, ""),
-                                   new_files.get(delta.file, ""), delta.address, [x.setting for x in group])
+        patch, line, after = revert_patch(adapter, delta.file, old_files.get(delta.file, ""),
+                                          new_files.get(delta.file, ""), delta.address,
+                                          [x.setting for x in group], with_text=True)
         ends = [x.end_line for x in group if x.end_line]
         owner = Owner(adapter.tool, delta.address, delta.file, line or delta.line, max(ends) if ends else delta.end_line,
                       how="the source line that changed")
@@ -84,7 +86,8 @@ def compile_fix(claim, delta, adapter, old_files: dict[str, str], new_files: dic
         return FixPlan(claim.id, "revert_change", resource, owner,
                        f"Put back {what} on {delta.address}{via} as it was before the change.",
                        patch=patch, commands=adapter.reapply(resource) if hasattr(adapter, "reapply") else [],
-                       alternative="If the new value was intended, fix what it points at instead.")
+                       alternative="If the new value was intended, fix what it points at instead.",
+                       edit=(delta.file, new_files.get(delta.file, ""), after) if patch else None)
     if delta.introduced_by == OUT_OF_BAND:
         owner, declared = None, False
         if adapter is not None:

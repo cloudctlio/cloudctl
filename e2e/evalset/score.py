@@ -123,7 +123,13 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
     out: dict = {"fault": fault["id"], "name": fault["name"], "split": fault["split"], "kinds": fault["kinds"],
                  "mode": mode, "run": meta.get("run"), "confidence": conf or "?", "seconds": secs,
                  "time_ok": time_ok, "fidelity": fidelity, "iac_fix_status": fix.get("status") or "absent",
-                 "iac_fix_resource": fix_res or None, "notes": []}
+                 "iac_fix_resource": fix_res or None, "fix_source": fix.get("source") or "today", "notes": []}
+    if isinstance(result.get("iac_fix_today"), dict):
+        # the same diagnosis through today's fix step, kept for comparison
+        alt = score_one(fault, {**{k: v for k, v in result.items() if k != "iac_fix_today"},
+                                "iac_fix": result["iac_fix_today"]}, meta, peers)
+        out["today_fix"] = {"iac_resource_ok": alt.get("iac_resource_ok"), "iac_fix_ok": alt.get("iac_fix_ok"),
+                            "resource": alt.get("iac_fix_resource"), "status": alt.get("iac_fix_status")}
     if meta.get("symptom_seen") is False:
         out["notes"].append("fault did not show before cctl ran")
     if fidelity is not None and fidelity < MIN_FIDELITY:
@@ -322,16 +328,31 @@ def report_md(rows: list[dict], agg: dict) -> str:
     if agg.get("invalid"):
         L.append("Not counted, recording invalid (record again): "
                  + ", ".join(f"{k} ({v})" for k, v in sorted(agg["invalid"].items())) + ".")
-    L += ["", "| Fault | Run | Mode | Verdict | Root cause | Conf | Fix | Classes |", "|---|---|---|---|---|---|---|---|"]
+    cmp = [r for r in rows if r.get("today_fix") and r["verdict"] != "INVALID"]
+    if cmp:
+        n = len(cmp)
+        L += ["", f"Same diagnosis, two fix pickers ({n} runs): new engine fix right "
+                  f"{sum(bool(r['iac_fix_ok']) for r in cmp)}/{n} (picked by the engine in "
+                  f"{sum(r.get('fix_source') == 'spg' for r in cmp)}), today's fix step right "
+                  f"{sum(bool(r['today_fix']['iac_fix_ok']) for r in cmp)}/{n}."]
+    L += ["", "| Fault | Run | Mode | Verdict | Root cause | Conf | Fix | Today's fix step | Classes |",
+          "|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["fault"], r["mode"], r.get("run") or 0)):
         if r["verdict"] == "INVALID":
-            L.append(f"| {r['fault']} {r['name']} | - | {r['mode']} | INVALID | - | - | - | {r['invalid']} |")
+            L.append(f"| {r['fault']} {r['name']} | - | {r['mode']} | INVALID | - | - | - | - | {r['invalid']} |")
             continue
         L.append(f"| {r['fault']} {r['name']} | {r.get('run') or '-'} | {r['mode']} | {r['verdict']} | "
                  f"{r.get('root_cause_found') or ('yes' if r['root_cause_ok'] else 'no')} | {r['confidence']} | "
-                 f"{'yes' if r['iac_fix_ok'] else 'no'} ({r['iac_fix_resource'] or r['iac_fix_status']}) | "
-                 f"{', '.join(r['classes']) or '-'} |")
+                 f"{'yes' if r['iac_fix_ok'] else 'no'} ({r['iac_fix_resource'] or r['iac_fix_status']}"
+                 f"{', engine' if r.get('fix_source') == 'spg' else ''}) | "
+                 f"{_today(r.get('today_fix'))} | {', '.join(r['classes']) or '-'} |")
     return "\n".join(L) + "\n"
+
+
+def _today(t: dict | None) -> str:
+    if not t:
+        return "-"
+    return f"{'yes' if t.get('iac_fix_ok') else 'no'} ({t.get('resource') or t.get('status')})"
 
 
 def invalid_row(fault: dict, reason: str) -> dict:

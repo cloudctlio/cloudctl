@@ -161,6 +161,19 @@ def with_fix_check_terraform(env: dict) -> dict:
     return {**env, "CLOUDCTL_TERRAFORM_BIN": tf} if tf else env
 
 
+def engine_env(f: catalog.Fault, where: Path, a) -> dict:
+    """Which engine picks cctl's fix. "spg" (the default): the Setting
+    Provenance Graph, given the untouched app as the healthy IaC baseline,
+    with today's fix step also run on the same diagnosis for comparison
+    (kept in iac_fix_today). "today": the old fix step alone."""
+    if getattr(a, "engine", "spg") != "spg":
+        return {}
+    base = where / "baseline"
+    if not base.exists():
+        catalog.copy_app(f.app, base)
+    return {"CLOUDCTL_SPG_BASELINE": str(base.resolve()), "CLOUDCTL_SPG_COMPARE": "1"}
+
+
 def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
     env = with_fix_check_terraform(env)
     t0 = time.time()
@@ -283,7 +296,9 @@ def record_one(f: catalog.Fault, a) -> None:
     iac = d / "iac"
     tflog = d / "terraform.log"
     catalog.copy_app(f.app, iac)
+    spg_env = engine_env(f, d, a)
     meta: dict = {"fault": f.id, "app": f.app, "prefix": prefix, "region": REGION, "started_at": now_iso(),
+                  "engine": getattr(a, "engine", "spg"),
                   "cctl": cctl_exe(), "model_env": {k: v for k, v in os.environ.items()
                                                     if k.startswith("CLOUDCTL_MODEL") or k in ("CLOUDCTL_CRITIC_MODEL", "CLOUDCTL_LOG_MODEL")}}
     set_state(f.id, stage="deploying", prefix=prefix, iac=str(iac))
@@ -356,6 +371,9 @@ def record_one(f: catalog.Fault, a) -> None:
                "CLOUDCTL_RECORD": str((d / "record.jsonl").resolve()),
                "CLOUDCTL_DIFF_FIRST_RECORD": str((d / "diff-first.json").resolve())}
         env.pop("CLOUDCTL_REPLAY", None)
+        for k in ("CLOUDCTL_SPG_BASELINE", "CLOUDCTL_SPG_COMPARE", "CLOUDCTL_SPG_PICK"):
+            env.pop(k, None)
+        env.update(spg_env)
         log(f"{f.id}: running cctl (log {d.name}/live.log)")
         meta.update(run_cctl(cctl_cmd(f.symptom, iac, d / "live.json"), env, d / "live.log", a.cctl_timeout))
         res = read_json(d / "live.json", {}) or {}
@@ -480,9 +498,13 @@ def replay_one(f: catalog.Fault, run: int, a, model: str | None = None) -> dict 
                 "CLOUDCTL_TF_SHOW": "0"})
     if (d / "diff-first.json").exists():
         env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str((d / "diff-first.json").resolve())
+    for k in ("CLOUDCTL_SPG_BASELINE", "CLOUDCTL_SPG_COMPARE", "CLOUDCTL_SPG_PICK"):
+        env.pop(k, None)
+    env.update(engine_env(f, rd, a))
     live_meta = read_json(d / "live.meta.json", {}) or {}
     meta = {"fault": f.id, "app": f.app, "prefix": live_meta.get("prefix"), "run": run, "mode": "replay",
-            "started_at": now_iso(), "model": model or env.get("CLOUDCTL_MODEL")}
+            "started_at": now_iso(), "model": model or env.get("CLOUDCTL_MODEL"),
+            "engine": getattr(a, "engine", "spg")}
     if a.no_guard:
         meta.update(run_cctl(cctl_cmd(f.symptom, iac, rd / "result.json"), env, rd / "cctl.log", a.cctl_timeout))
     else:
@@ -885,6 +907,8 @@ def main() -> int:
                          "the run is still left out of scoring)")
     ap.add_argument("--warmup-max", type=int, default=480, help="record: max seconds to wait for the symptom")
     ap.add_argument("--cctl-timeout", type=int, default=1200)
+    ap.add_argument("--engine", choices=["spg", "today"], default="spg",
+                    help="record/replay: which engine picks cctl's fix (spg also runs today's step to compare)")
     ap.add_argument("--port", type=int, help="emulate: emulator port (default: a free one)")
     ap.add_argument("--models", default="", help="cost/models/compare: comma-separated model ids to swap in")
     ap.add_argument("--price", action="append", default=[],

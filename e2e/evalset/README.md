@@ -42,7 +42,11 @@ For each fault, `record`:
    out-of-band change made with the AWS API, as written in `catalog/<app>.json`;
 4. waits until the symptom shows (queue backlog, 5xx, failed executions...);
 5. runs `cloudctl debug --agent --iac-root runs/<fault>/iac` with
-   `CLOUDCTL_RECORD` (every read cctl makes) and `CLOUDCTL_DIFF_FIRST_RECORD`;
+   `CLOUDCTL_RECORD` (every read cctl makes) and `CLOUDCTL_DIFF_FIRST_RECORD`.
+   With `--engine spg` (the default) cctl also gets the untouched app as its healthy
+   baseline (`runs/<fault>/baseline`), so the Setting Provenance Graph picks the fix,
+   and today's fix step runs on the same diagnosis for comparison (`iac_fix_today`;
+   the scorecard shows both). `--engine today` runs the old fix step alone;
 6. runs a **coverage sweep** (`sweep.py`): cctl's own read tools on every resource
    in the state, so replays can answer reads the live run didn't make (no model cost);
 7. saves the injected Terraform + state (`snapshot/`), then **destroys the stack**.

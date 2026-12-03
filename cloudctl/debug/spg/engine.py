@@ -86,6 +86,7 @@ def analyze(iac_root: str | Path, diagnosis_text: str = "", symptom: str = "", b
         if v.status == VERIFIED:
             proven.append((c, kernel.by_id[c.delta_ids[0]]))
     done: set[tuple] = set()
+    current = dict(new_files)
     for c, d in proven:
         # one source fix per block and file, so the patch applies as one edit
         key = (d.address, d.file) if d.introduced_by == IAC_CHANGE and d.file else (d.id,)
@@ -93,7 +94,10 @@ def analyze(iac_root: str | Path, diagnosis_text: str = "", symptom: str = "", b
             continue
         done.add(key)
         also = [x for _, x in proven if x is not d and (x.address, x.file) == key]
-        res.fixes.append(fixgen.compile_fix(c, d, _adapter_for(adapters, new_files, d), old_files, new_files, also))
+        fx = fixgen.compile_fix(c, d, _adapter_for(adapters, new_files, d), old_files, current, also)
+        if fx.edit:
+            current[fx.edit[0]] = fx.edit[2]   # later fixes in this file build on this one
+        res.fixes.append(fx)
     named = {i for c in claims for i in c.delta_ids} | {d.id for d in harmless}
     res.unexplained = [d.short() for d in deltas if d.id not in named]
     for d in harmless:

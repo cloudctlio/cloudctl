@@ -397,6 +397,18 @@ def _add_causes(out: dict, summaries: list[str]) -> None:
     out["additional_causes"] = have + [s for s in summaries if s not in have]
 
 
+def _compact_drift(x: dict) -> dict:
+    def clip(v):
+        t = v if isinstance(v, (int, float, bool)) or v is None else str(v)
+        return t[:400] if isinstance(t, str) else t
+    return {"resource_key": x.get("resource_key", ""), "resource_type": x.get("resource_type", ""),
+            "resource_name": x.get("resource_name", ""), "kind": x.get("kind", "modified"),
+            "fields": [{"field": f.get("field"), "expected": clip(f.get("expected")), "live": clip(f.get("live"))}
+                       for f in (x.get("fields") or [])[:10]],
+            "changed_at": x.get("changed_at"), "changed_by": x.get("changed_by", ""),
+            "route": x.get("route", ""), "source": x.get("source", "")}
+
+
 def apply_to_report(report: dict, d: dict | None) -> dict:
     """Attach the checks to the agent's answer and cap confidence when the
     answer leaves a found cause out, leaves a symptom unexplained, or rests on
@@ -427,6 +439,10 @@ def apply_to_report(report: dict, d: dict | None) -> dict:
         "confidence": ex.get("confidence"),
         "ran": True,
     }
+    # Live-vs-declared drift, for the Setting Provenance Graph (monitors left out)
+    drift = [_compact_drift(x) for x in d.get("drift") or [] if not x.get("observer")]
+    if drift:
+        out["diff_first"]["drift"] = drift[:30]
     leads = (ex.get("newer_than_metrics") or []) + (ex.get("unplaced_drift") or [])
     if leads:
         out["diff_first"]["unchecked_leads"] = [c["summary"] for c in leads]

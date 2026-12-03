@@ -111,9 +111,13 @@ class FixPlan:
     patch: str = ""              # unified diff for a source edit, relative paths
     commands: list[str] = field(default_factory=list)
     alternative: str = ""
+    # (file, text before, text after) of a source fix; the engine chains
+    # fixes in one file, so "before" is the text after earlier fixes
+    edit: tuple | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        d.pop("edit", None)
         return d
 
 

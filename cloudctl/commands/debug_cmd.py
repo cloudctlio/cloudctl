@@ -458,16 +458,17 @@ def _ground_remediation(d: dict, fix: Optional[dict], iac_root: Optional[str], a
                                                   "replaced_with_iac_step", "target")}
 
 
-def _spg_pass(d: dict, iac_root: str, issue: str) -> dict | None:
-    """The Setting Provenance Graph pass (first version, opt-in): set
-    CLOUDCTL_SPG_BASELINE to the healthy IaC (a git revision of the IaC repo
-    or a directory). It links the diagnosis to the settings that changed or
-    drifted, checks each claim and compiles a fix at the owning line. Never
-    fails the debug run."""
+def _spg_pass(d: dict, iac_root: str, issue: str, deadline: Optional[float] = None
+              ) -> tuple[Optional[dict], Optional[dict]]:
+    """The Setting Provenance Graph pass: set CLOUDCTL_SPG_BASELINE to the
+    healthy IaC (a git revision of the IaC repo or a directory). It links the
+    diagnosis to the settings that changed or drifted, checks each claim and
+    compiles a fix at the owning line. Returns (the engine's result, its fix
+    in iac_fix form or None when it proved none). Never fails the debug run."""
     import os as _os_spg  # noqa: PLC0415
     baseline = _os_spg.environ.get("CLOUDCTL_SPG_BASELINE", "").strip()
     if not baseline:
-        return None
+        return None, None
     try:
         from cloudctl.debug.spg import analyze  # noqa: PLC0415
         from cloudctl.debug.spg.live import from_diff_first  # noqa: PLC0415
@@ -484,9 +485,17 @@ def _spg_pass(d: dict, iac_root: str, issue: str) -> dict | None:
         sig_path = _os_spg.environ.get("CLOUDCTL_SPG_SIGNATURES", "")
         sig = SignatureModel.load(sig_path) if sig_path else None
         res = analyze(iac_root, text, issue or "", baseline=baseline, drift=drift, signatures=sig)
-        return res.to_dict()
+        from cloudctl.debug.spg.as_fix import to_iac_fix  # noqa: PLC0415
+        try:
+            fix = to_iac_fix(res, iac_root, deadline=deadline)
+        except Exception as exc:  # noqa: BLE001
+            fix = None
+            out = res.to_dict()
+            out["fix_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            return out, None
+        return res.to_dict(), fix
     except Exception as exc:  # noqa: BLE001
-        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}, None
 
 
 def _iac_fix(diagnosis: dict, iac_dir: str, account: Optional[str], region: Optional[str],
@@ -681,7 +690,28 @@ def debug_issue(
                 # Whatever the investigation left, plus a floor so a fix can
                 # still be located and proposed after a run that used it all.
                 _deadline = max(_deadline, _time.monotonic() + 20)
-            fix = _iac_fix(d, iac_root, account, region, deadline=_deadline)
+            # With a healthy baseline set, the Setting Provenance Graph picks
+            # the fix; the model-proposed edit is the fallback when it proves
+            # none (CLOUDCTL_SPG_PICK=0 keeps the old pick, the engine's result
+            # still goes in "spg"; CLOUDCTL_SPG_COMPARE=1 runs both and keeps
+            # the old one in "iac_fix_today").
+            import os as _os_pick  # noqa: PLC0415
+            spg, spg_fix = _spg_pass(d, iac_root, issue, deadline=_deadline)
+            if spg is not None:
+                d["spg"] = spg
+            if _os_pick.environ.get("CLOUDCTL_SPG_PICK", "1") == "0":
+                spg_fix = None
+            compare = _os_pick.environ.get("CLOUDCTL_SPG_COMPARE", "") == "1"
+            today_fix = _iac_fix(d, iac_root, account, region, deadline=_deadline) \
+                if (spg_fix is None or compare) else None
+            if spg_fix is not None:
+                fix = spg_fix
+                if today_fix is not None:
+                    d["iac_fix_today"] = today_fix
+            else:
+                fix = today_fix
+                if spg is not None and isinstance(fix, dict):
+                    fix.setdefault("source", "today")
             d["iac_fix"] = fix
             # The located resource is better evidence of how it is deployed
             # than CloudTrail (which lags and only covers 24 h): let --resolve
@@ -689,10 +719,6 @@ def debug_issue(
             if fix.get("resource") and d.get("deployment_source") in (None, "", "unknown", "manual"):
                 d["deployment_source"] = fix.get("kind")
                 d["iac_file_hint"] = f"{fix.get('file')}:{fix.get('lines')} ({fix.get('resource')})"
-        if iac_root and d.get("root_cause"):
-            spg = _spg_pass(d, iac_root, issue)
-            if spg is not None:
-                d["spg"] = spg
         if d.get("root_cause"):
             _ground_remediation(d, fix, iac_root, all_fetched)
 

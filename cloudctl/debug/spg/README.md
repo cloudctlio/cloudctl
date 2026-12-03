@@ -42,6 +42,14 @@ agent and caller fields. Azure and GCP parsers are tested on fixtures only.
     # optional learned signatures
     CLOUDCTL_SPG_SIGNATURES=signatures.json
 
+With a baseline set, the engine picks the fix: its patch becomes `iac_fix`
+(`"source": "spg"`) and its steps replace the model's, and the edit is
+checked with `terraform validate` / `cdk synth` like today's. When it proves
+no fix, today's model-proposed edit is used (`"source": "today"`).
+
+    CLOUDCTL_SPG_PICK=0      # keep today's pick; the engine's result still goes in "spg"
+    CLOUDCTL_SPG_COMPARE=1   # also run today's step; kept in "iac_fix_today"
+
     # before a deploy: exit code 2 when a change would break a request path
     python -m cloudctl.debug.spg.predeploy --iac . --plan plan.json
     python -m cloudctl.debug.spg.predeploy --iac . --baseline origin/main
