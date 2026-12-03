@@ -287,3 +287,137 @@ def test_offline_bench_holds():
     s = spg_bench.run(None, None)["summary"]["all"]
     assert s["controls_clean_spg"] == s["controls"]
     assert s["spg_pass"] >= 25 and s["spg_target"] >= 26
+
+
+# ---------------------------------------------------------------- pre-deploy
+
+from cloudctl.debug.spg import predeploy  # noqa: E402
+
+_APP_TF = {
+    "main.tf": '''
+resource "aws_apigatewayv2_api" "web" {
+  name = "web"
+}
+
+resource "aws_apigatewayv2_integration" "web" {
+  api_id           = aws_apigatewayv2_api.web.id
+  integration_uri  = aws_lambda_function.api.invoke_arn
+}
+
+resource "aws_lambda_function" "api" {
+  function_name = "api"
+  role          = aws_iam_role.api.arn
+  memory_size   = 256
+  environment {
+    variables = {
+      QUEUE_URL = aws_sqs_queue.jobs.url
+    }
+  }
+}
+
+resource "aws_sqs_queue" "jobs" {
+  name = "jobs"
+}
+
+resource "aws_iam_role" "api" {
+  name = "api"
+}
+
+resource "aws_iam_role_policy" "api" {
+  role   = aws_iam_role.api.id
+  policy = jsonencode({ Statement = [{ Action = ["sqs:SendMessage"], Resource = aws_sqs_queue.jobs.arn }] })
+}
+'''}
+
+
+def _tf_app(tmp_path: Path, edits: dict[str, str] | None = None) -> tuple[Path, Path]:
+    base = _write(tmp_path / "base", dict(_APP_TF))
+    files = dict(_APP_TF)
+    for old, new in (edits or {}).items():
+        files["main.tf"] = files["main.tf"].replace(old, new)
+    return base, _write(tmp_path / "new", files)
+
+
+def test_predeploy_repoint_is_high_with_path(tmp_path):
+    base, new = _tf_app(tmp_path, {"QUEUE_URL = aws_sqs_queue.jobs.url": 'QUEUE_URL = "https://example/jobs-v2"'})
+    ws = predeploy.check(new, baseline=base)
+    assert ws and ws[0].risk == predeploy.HIGH
+    assert ws[0].address == "aws_lambda_function.api"
+    assert ws[0].path[0].startswith("aws_apigatewayv2") and ws[0].path[-1] == "aws_lambda_function.api"
+
+
+def test_predeploy_harmless_change_is_quiet(tmp_path):
+    base, new = _tf_app(tmp_path, {"memory_size   = 256": "memory_size   = 512"})
+    ws = predeploy.check(new, baseline=base)
+    assert all(w.risk == predeploy.LOW for w in ws)
+
+
+def test_predeploy_permission_swap_reaches_policy_through_role(tmp_path):
+    base, new = _tf_app(tmp_path, {'["sqs:SendMessage"]': '["sqs:GetQueueUrl"]'})
+    ws = predeploy.check(new, baseline=base)
+    w = ws[0]
+    assert w.risk == predeploy.HIGH and w.address == "aws_iam_role_policy.api"
+    assert w.path[-2:] == ["aws_iam_role.api", "aws_iam_role_policy.api"]
+
+
+def test_predeploy_terraform_plan_reader(tmp_path):
+    base, new = _tf_app(tmp_path)
+    plan = {"format_version": "1.2", "resource_changes": [
+        {"address": "aws_sqs_queue.jobs", "mode": "managed", "type": "aws_sqs_queue", "name": "jobs",
+         "change": {"actions": ["delete", "create"], "before": {"name": "jobs"}, "after": {"name": "jobs2"},
+                    "after_unknown": {"arn": True, "url": True}}},
+        {"address": "aws_lambda_function.api", "mode": "managed", "type": "aws_lambda_function", "name": "api",
+         "change": {"actions": ["update"], "before": {"memory_size": 256, "last_modified": "x"},
+                    "after": {"memory_size": 128}, "after_unknown": {"last_modified": True}}},
+        {"address": "data.aws_caller_identity.me", "mode": "data", "change": {"actions": ["read"]}}]}
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(plan), encoding="utf-8")
+    ds = predeploy.read_plan(p)
+    assert {(d.address, d.setting) for d in ds} >= {("aws_sqs_queue.jobs", "(resource)"), ("aws_sqs_queue.jobs", "name"),
+                                                    ("aws_lambda_function.api", "memory_size")}
+    ws = predeploy.check(new, plan=p)
+    by = {(w.address, w.setting): w for w in ws}
+    assert by[("aws_sqs_queue.jobs", "(resource)")].action == "replace"
+    assert by[("aws_lambda_function.api", "memory_size")].risk == predeploy.HIGH   # 256 -> 128 on the request path
+    assert ("aws_lambda_function.api", "last_modified") not in by                  # provider-computed
+
+
+def test_predeploy_change_set_and_templates():
+    cs = {"ChangeSetName": "x", "Changes": [
+        {"Type": "Resource", "ResourceChange": {"Action": "Modify", "LogicalResourceId": "WorkerFn",
+                                                "ResourceType": "AWS::Lambda::Function", "Replacement": "False",
+                                                "Details": [{"Target": {"Attribute": "Properties", "Name": "ReservedConcurrentExecutions"}}]}},
+        {"Type": "Resource", "ResourceChange": {"Action": "Remove", "LogicalResourceId": "Route"}}]}
+    ds = predeploy.from_change_set(cs)
+    assert ("WorkerFn", "reserved_concurrent_executions") in {(d.address, d.setting) for d in ds}
+    assert ("Route", "(resource)") in {(d.address, d.setting) for d in ds}
+    old = {"Resources": {"Fn": {"Type": "AWS::Lambda::Function", "Properties": {"Timeout": 30, "Tags": [{"Key": "a", "Value": "b"}]}}}}
+    new = {"Resources": {"Fn": {"Type": "AWS::Lambda::Function", "Properties": {"Timeout": 3, "Tags": [{"Key": "a", "Value": "c"}]}}}}
+    ds = predeploy.from_templates(old, new)
+    assert ("Fn", "Timeout", 30, 3) in {(d.address, d.setting, d.before, d.after) for d in ds}
+
+
+def test_predeploy_pulumi_preview_and_what_if():
+    pv = {"steps": [
+        {"op": "update", "urn": "urn:pulumi:dev::app::aws:lambda/function:Function::worker",
+         "oldState": {"inputs": {"timeout": 30, "environment": {"variables": {"Q": "a"}}}},
+         "newState": {"inputs": {"timeout": 30, "environment": {"variables": {"Q": "b"}}}}},
+        {"op": "delete", "urn": "urn:pulumi:dev::app::aws:ec2/route:Route::internet"},
+        {"op": "same", "urn": "urn:pulumi:dev::app::aws:s3/bucket:Bucket::b"}]}
+    got = {(d.address, d.setting, d.after) for d in predeploy.from_pulumi_preview(pv)}
+    assert ("worker", "environment.variables.Q", "b") in got and ("internet", "(resource)", None) in got
+    wi = {"status": "Succeeded", "changes": [
+        {"resourceId": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Web/sites/api", "changeType": "Modify",
+         "delta": [{"path": "properties.siteConfig", "propertyChangeType": "Modify", "children": [
+             {"path": "minTlsVersion", "propertyChangeType": "Modify", "before": "1.2", "after": "1.0"}]}]},
+        {"resourceId": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/routeTables/rt", "changeType": "Delete"},
+        {"resourceId": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Web/sites/x", "changeType": "NoChange"}]}
+    got = {(d.address, d.setting) for d in predeploy.from_what_if(wi)}
+    assert got == {("api", "site_config.min_tls_version"), ("rt", "(resource)")}
+
+
+def test_predeploy_bench_threshold():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e" / "evalset"))
+    import spg_predeploy
+    s = spg_predeploy.run(None)["summary"]
+    assert s["caught_high"] >= 25 and s["harmless_high"] == 0
