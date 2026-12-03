@@ -398,6 +398,52 @@ class TestDeployedNameLocalizes:
         assert r["localized_ok"] is False and "not_localized" in r["classes"]
 
 
+    # Negative cases: the deployed-name match was added after seeing p03's live answer,
+    # so it must not let a wrong resource through.
+    P03 = {"prefix": "cctl-ev-p03-mz13", "app": "pipeline"}
+
+    @pytest.mark.parametrize("text", [
+        "Enrichment fails: the timeout on cctl-ev-p03-mz13-validate was cut to 3s.",  # another function, same app
+        "The timeout on cctl-ev-p03-mz13-enrich-policy was cut to 3s.",     # longer name that starts the same
+        "A timeout in stack cctl-ev-p03-mz13 is hit by enrichment work.",   # only the app prefix
+        "The timeout on cctl-ev-p03-mz13-enrichx was cut to 3s.",           # name that merely contains it
+        "The timeout on xcctl-ev-p03-mz13-enrich was cut to 3s.",           # embedded in a longer token
+        "The timeout on cctl-ev-p07-zz99-enrich was cut to 3s.",            # another run's stack
+    ])
+    def test_wrong_resource_names_are_not_localized(self, text):
+        f = BY_ID["p03"]
+        r = score.score_one(f.data, {"root_cause": text, "confidence": "MEDIUM"}, self.P03, _peers(f))
+        assert r["localized_ok"] is False, text
+        assert "not_localized" in r["classes"]
+
+    @staticmethod
+    def _all_names(app: str) -> dict[str, str]:
+        import re as _re
+        out = {}
+        for tf in (EVALSET / "apps" / app).glob("*.tf"):
+            text = tf.read_text(encoding="utf-8")
+            for m in _re.finditer(r'^resource\s+"([\w-]+)"\s+"([\w-]+)"', text, _re.M):
+                addr = f"{m.group(1)}.{m.group(2)}"
+                for n in catalog.deployed_names([addr], app):
+                    out[addr] = n
+        return out
+
+    @pytest.mark.parametrize("fid", sorted(f.id for f in FAULTS if not f.gt.get("expect_no_fault")))
+    def test_no_other_resource_in_the_app_localizes(self, fid):
+        """For every fault: naming any OTHER deployed resource of the app (whose name isn't
+        also a ground-truth resource's) must not count as localizing the fault."""
+        f = BY_ID[fid]
+        names = self._all_names(f.app)
+        prefix = f"cctl-ev-{fid}-ab12"
+        for gf in f.gt["faults"]:
+            right = {names[a] for a in gf["iac_resources"] if a in names}
+            for addr, n in names.items():
+                if addr in gf["iac_resources"] or n in right:
+                    continue
+                pats = score.deployed_name_patterns(gf["iac_resources"], prefix, f.app)
+                assert not any(score._rx(p).search(f"Broken: {prefix}-{n} is misconfigured.") for p in pats), (addr, n)
+
+
 class TestInvalidBaseline:
     """A recording made on an app that was broken before the fault is listed, never scored."""
 
