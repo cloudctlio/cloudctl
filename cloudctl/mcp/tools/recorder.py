@@ -34,7 +34,7 @@ _REPLAY_PATH_LOADED: str | None = None
 # A replayed verdict is only comparable to the recorded one when fidelity is
 # high — a run full of misses reasoned from thinner evidence than the
 # original, and its divergence says nothing about the change under test.
-REPLAY_STATS = {"exact": 0, "fuzzy": 0, "fallback": 0, "miss": 0}
+REPLAY_STATS = {"exact": 0, "near": 0, "fuzzy": 0, "fallback": 0, "miss": 0}
 
 # Session cache: parallel investigation branches routinely repeat identical
 # read calls (same list/describe on the same resources). Within one
@@ -58,6 +58,18 @@ _NON_CANONICAL = {"profile"}
 # Primary identifier per tool for fuzzy matching, in priority order.
 _ID_FIELDS = ("resource_name", "resource_hint", "service_type", "metric_name",
               "symptom", "action", "role")
+
+# Fields that only widen or narrow a read (time window, page size, statistic).
+# A recording that differs from the request ONLY in these is the same read of
+# the same resource: a "near" match, much better evidence than a fuzzy match on
+# the primary id alone (which for query_metrics ignores the dimensions, so it
+# can serve another resource's metric).
+_VOLATILE = {"minutes", "max_events", "stat", "baseline_offset_hours", "region"}
+
+
+def _stable(canonical: dict) -> str:
+    return json.dumps({k: v for k, v in canonical.items() if k not in _VOLATILE},
+                      sort_keys=True, default=str)
 
 
 def _canonical(fn, args, kwargs) -> dict:
@@ -123,6 +135,12 @@ def _lookup(tool: str, canonical: dict) -> str:
             REPLAY_STATS["exact"] += 1
             return rec["output"]
 
+    stable = _stable(canonical)
+    for rec in recs:
+        if _stable(rec.get("input", {})) == stable:
+            REPLAY_STATS["near"] += 1
+            return rec["output"]
+
     want = _primary_id(canonical).lower()
     if want:
         for rec in recs:
@@ -176,7 +194,7 @@ def replay_meta(path: str) -> dict:
 def replay_fidelity() -> dict:
     """Fidelity summary for the current process's replay lookups."""
     total = sum(REPLAY_STATS.values())
-    score = (REPLAY_STATS["exact"] + REPLAY_STATS["fuzzy"]) / total if total else 0.0
+    score = (REPLAY_STATS["exact"] + REPLAY_STATS["near"] + REPLAY_STATS["fuzzy"]) / total if total else 0.0
     return {**REPLAY_STATS, "total": total, "fidelity": round(score, 3)}
 
 

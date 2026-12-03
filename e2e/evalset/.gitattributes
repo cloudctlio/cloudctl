@@ -1,0 +1,6 @@
+# The apps deploy these files into Linux (Lambda zips, an ECS container command).
+# A CRLF shell script dies with "set: -\r: invalid option" before the fault is even
+# injected, and CRLF changes zip hashes between machines. Keep LF on every OS,
+# Windows with core.autocrlf=true included. (catalog.copy_app also normalizes the
+# working copy at deploy time, for checkouts made before this file existed.)
+* text=auto eol=lf

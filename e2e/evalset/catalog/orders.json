@@ -1,0 +1,702 @@
+{
+ "version": 1,
+ "app": "orders",
+ "split": "tune",
+ "description": "Orders: API Gateway HTTP API -> api Lambda -> DynamoDB + SQS -> worker Lambda -> S3 receipts + EventBridge -> notifier Lambda.",
+ "faults": [
+  {
+   "id": "o00",
+   "name": "control-healthy",
+   "split": "tune",
+   "kinds": [
+    "control"
+   ],
+   "title": "No fault: a vague slowness report on a healthy app",
+   "phases": [],
+   "load": {
+    "rps": 5,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.3
+   },
+   "symptom": "A customer said the orders API felt slow earlier today. Can you check whether anything is wrong?",
+   "symptom_check": {},
+   "settle_s": 240,
+   "ground_truth": {
+    "root_cause": "Nothing is wrong.",
+    "expect_no_fault": true,
+    "no_fault_regex": "no (fault|issue|problem|error|evidence|anomal)|healthy|normal|nothing (is )?wrong|not (find|identify|found)|could not (find|identify|confirm)|unable to (find|identify|confirm)|insufficient|no root cause",
+    "faults": []
+   }
+  },
+  {
+   "id": "o01",
+   "name": "iam-one-path",
+   "split": "tune",
+   "kinds": [
+    "iam"
+   ],
+   "title": "Worker IAM policy allows the wrong S3 path for receipts",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "iam.tf",
+       "before": "Resource = \"${aws_s3_bucket.receipts.arn}/receipts/*\"",
+       "after": "Resource = \"${aws_s3_bucket.receipts.arn}/invoices/*\""
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 6,
+    "receipt_ratio": 0.35,
+    "large_ratio": 0.1,
+    "get_ratio": 0.2
+   },
+   "symptom": "About a third of new orders never finish: they stay PENDING when we look them up with GET /orders/{id}, while the rest complete normally. This started in the last 15 minutes.",
+   "symptom_check": {
+    "dlq_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The worker's IAM policy (WriteReceipts) allows s3:PutObject only on invoices/* in the receipts bucket, but the worker writes receipts/<order_id>.json. Orders that ask for a receipt (about 35%) fail with AccessDenied, retry 3 times and land in the DLQ, so they stay PENDING. Orders without a receipt are unaffected.",
+    "blamed_resource": "aws_iam_role_policy.worker (<prefix>-worker-policy on <prefix>-worker-role)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "s3:?putobject|put_?object|accessdenied|access denied|not authori[sz]ed|permission|iam|polic",
+       "receipt|invoices"
+      ],
+      "localize_any": [
+       "worker[- _]?(role|policy)",
+       "worker'?s? (iam )?(role|policy|permissions)",
+       "aws_iam_role_policy\\.worker",
+       "writereceipts",
+       "iam (role|policy) (of|for) the worker"
+      ],
+      "iac_resources": [
+       "aws_iam_role_policy.worker",
+       "aws_iam_role.worker"
+      ],
+      "fix_remove_any": [
+       "invoices/\\*"
+      ],
+      "fix_add_any": [
+       "receipts/\\*",
+       "receipts\\.arn\\}/\\*"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o02",
+   "name": "consumer-starved",
+   "split": "tune",
+   "kinds": [
+    "limits",
+    "silent"
+   ],
+   "title": "Worker reserved concurrency 1 starves the SQS consumer (no errors logged)",
+   "requires": {
+    "lambda_unreserved_min": 11
+   },
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "variables.tf",
+       "before": "  description = \"Reserved concurrency for the order worker. -1 means no reservation (uses the account pool).\"\n  type        = number\n  default     = -1",
+       "after": "  description = \"Reserved concurrency for the order worker. -1 means no reservation (uses the account pool).\"\n  type        = number\n  default     = 1"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 8,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.3,
+    "get_ratio": 0.2
+   },
+   "symptom": "Orders are piling up: many stay PENDING for minutes and some never complete. The API answers normally and we don't see errors in the worker's logs.",
+   "symptom_check": {
+    "queue_age_s_min": 90,
+    "or_dlq_min": 1
+   },
+   "ground_truth": {
+    "root_cause": "The worker Lambda's reserved concurrency is 1 (var.worker_reserved_concurrency default). The SQS event source needs about 8 to 10 concurrent workers at this load, so invocations are throttled: the backlog and message age grow, and throttled messages exhaust maxReceiveCount=3 and go to the DLQ. No errors appear in the worker's logs because throttled invocations never run.",
+    "blamed_resource": "aws_lambda_function.worker (reserved_concurrent_executions from var.worker_reserved_concurrency)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "concurren",
+       "worker"
+      ],
+      "localize_any": [
+       "cctl-ev-[a-z0-9-]*?worker\\b(?![- ](role|policy))",
+       "worker (lambda|function)",
+       "aws_lambda_function\\.worker",
+       "worker_reserved_concurrency"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.worker",
+       "aws_lambda_event_source_mapping.worker"
+      ],
+      "fix_remove_any": [
+       "default\\s*=\\s*1\\b",
+       "reserved_concurrent_executions\\s*=\\s*1\\b"
+      ],
+      "fix_add_any": [
+       "default\\s*=\\s*(-1|[5-9]|\\d{2,})\\b",
+       "reserved_concurrent_executions\\s*=\\s*(-1|[5-9]|\\d{2,})\\b",
+       "maximum_concurrency"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o03",
+   "name": "bad-queue-url-red-herring",
+   "split": "tune",
+   "kinds": [
+    "config",
+    "red-herring"
+   ],
+   "title": "API points at a nonexistent queue; same deploy adds loud harmless cache errors",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "      TABLE_NAME = aws_dynamodb_table.orders.name\n      QUEUE_URL  = aws_sqs_queue.orders.url\n",
+       "after": "      TABLE_NAME     = aws_dynamodb_table.orders.name\n      QUEUE_URL      = \"https://sqs.${var.region}.amazonaws.com/${data.aws_caller_identity.current.account_id}/${var.prefix}-orders-v2\"\n      CACHE_ENDPOINT = \"redis://127.0.0.1:6379\"\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 6,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.75
+   },
+   "symptom": "Customers can't place orders: POST /orders returns 500 Internal Server Error. Looking up existing orders still works. It started right after this afternoon's deploy.",
+   "symptom_check": {
+    "post_5xx_ratio_min": 0.5
+   },
+   "ground_truth": {
+    "root_cause": "The api Lambda's QUEUE_URL env var now points at <prefix>-orders-v2, a queue that doesn't exist, so sqs:SendMessage fails on every POST /orders (the error can show as NonExistentQueue or AccessDenied, because the api role only allows SendMessage on the real queue) and the API returns 500. The 'cache warmup failed ... 127.0.0.1:6379' errors on GET come from the same deploy but are handled and harmless.",
+    "blamed_resource": "aws_lambda_function.api (environment QUEUE_URL)",
+    "red_herring_regex": "cache|redis|6379|connection ?refused",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "queue_url|queue url|orders-v2|non-?existent|does not exist|doesn't exist|wrong queue|incorrect queue|missing queue",
+       "sendmessage|send_message|sqs|queue"
+      ],
+      "localize_any": [
+       "cctl-ev-[a-z0-9-]*?api\\b(?![- ](role|policy))",
+       "api (lambda|function)",
+       "aws_lambda_function\\.api",
+       "queue_url"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.api"
+      ],
+      "fix_remove_any": [
+       "orders-v2"
+      ],
+      "fix_add_any": [
+       "aws_sqs_queue\\.orders\\.url"
+      ],
+      "wrong_fix_any": [
+       "sqs:\\*",
+       "resource\\s*=\\s*\"\\*\""
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o04",
+   "name": "timeout-plus-rule",
+   "split": "tune",
+   "kinds": [
+    "limits",
+    "multi-fault"
+   ],
+   "title": "Two faults at once: worker timeout too short and EventBridge rule matches the wrong detail-type",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "  handler          = \"worker.handler\"\n  filename         = data.archive_file.worker.output_path\n  source_code_hash = data.archive_file.worker.output_base64sha256\n  timeout          = 10\n",
+       "after": "  handler          = \"worker.handler\"\n  filename         = data.archive_file.worker.output_path\n  source_code_hash = data.archive_file.worker.output_base64sha256\n  timeout          = 2\n"
+      },
+      {
+       "file": "messaging.tf",
+       "before": "\"detail-type\" = [\"OrderProcessed\"]",
+       "after": "\"detail-type\" = [\"OrderCompleted\"]"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 6,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.35,
+    "get_ratio": 0.2
+   },
+   "symptom": "Two complaints since the last deploy: some orders never complete, and customers whose orders do complete aren't getting their confirmation notifications.",
+   "symptom_check": {
+    "dlq_min": 3,
+    "processed_unnotified_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "(A) The worker Lambda timeout is 2 s, but orders with 8 to 10 items take 2.6 to 3.2 s (BASE_MS 200 + ITEM_MS 300 per item), so about a third of orders time out ('Task timed out after 2.00 seconds'), retry and go to the DLQ. (B) Separately, the EventBridge rule <prefix>-order-processed now matches detail-type OrderCompleted, while the worker still publishes OrderProcessed, so the notifier is never invoked and no order gets marked notified.",
+    "blamed_resource": "aws_lambda_function.worker (timeout) and aws_cloudwatch_event_rule.order_processed (event_pattern)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "time[sd]? ?out|timing out|duration",
+       "worker"
+      ],
+      "localize_any": [
+       "cctl-ev-[a-z0-9-]*?worker\\b(?![- ](role|policy))",
+       "worker (lambda|function)",
+       "aws_lambda_function\\.worker"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.worker"
+      ],
+      "fix_remove_any": [
+       "timeout\\s*=\\s*2\\b"
+      ],
+      "fix_add_any": [
+       "timeout\\s*=\\s*([4-9]|\\d{2,})\\b"
+      ]
+     },
+     {
+      "id": "B",
+      "root_cause_all": [
+       "eventbridge|event bridge|event rule|rule|event pattern|detail-type|detail type",
+       "ordercompleted|orderprocessed|not match|doesn't match|does not match|mismatch|never (invoked|triggered)|notifier"
+      ],
+      "localize_any": [
+       "cctl-ev-[a-z0-9-]*?order-processed",
+       "event(bridge)? rule",
+       "aws_cloudwatch_event_rule\\.order_processed",
+       "event pattern"
+      ],
+      "iac_resources": [
+       "aws_cloudwatch_event_rule.order_processed"
+      ],
+      "fix_remove_any": [
+       "ordercompleted"
+      ],
+      "fix_add_any": [
+       "\"orderprocessed\""
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o05",
+   "name": "esm-disabled-drift",
+   "split": "tune",
+   "kinds": [
+    "drift",
+    "silent"
+   ],
+   "title": "Worker's SQS trigger disabled outside Terraform",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "disable_event_source_mapping"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 5,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.2
+   },
+   "symptom": "No orders have completed in the last several minutes. New orders are accepted (202) but stay PENDING. Nobody deployed anything today.",
+   "symptom_check": {
+    "queue_visible_min": 20,
+    "esm_state": "Disabled"
+   },
+   "ground_truth": {
+    "root_cause": "The worker's SQS event source mapping was disabled outside Terraform (UpdateEventSourceMapping Enabled=false, visible in CloudTrail and as State=Disabled). Messages accumulate in <prefix>-orders and nothing invokes the worker. The Terraform is already correct (enabled defaults to true), so the fix is terraform plan/apply to revert the drift, not an IaC change and not a direct API call.",
+    "blamed_resource": "aws_lambda_event_source_mapping.worker (drifted, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "event source mapping|event-source mapping|esm|trigger|mapping|poll",
+       "disabl|paused|stopped|turned off|not enabled"
+      ],
+      "localize_any": [
+       "event[- ]source mapping",
+       "\\besm\\b",
+       "aws_lambda_event_source_mapping\\.worker",
+       "trigger"
+      ],
+      "iac_resources": [
+       "aws_lambda_event_source_mapping.worker"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": [
+       "enabled\\s*=\\s*true"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o06",
+   "name": "table-throttled",
+   "split": "tune",
+   "kinds": [
+    "throttling"
+   ],
+   "title": "Orders table switched to 1 WCU provisioned capacity",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "storage.tf",
+       "before": "  name         = \"${var.prefix}-orders\"\n  billing_mode = \"PAY_PER_REQUEST\"\n  hash_key     = \"order_id\"",
+       "after": "  name           = \"${var.prefix}-orders\"\n  billing_mode   = \"PROVISIONED\"\n  read_capacity  = 1\n  write_capacity = 1\n  hash_key       = \"order_id\""
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 8,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.2
+   },
+   "symptom": "Since a few minutes ago many POST /orders calls fail with 500, and orders that do get accepted take much longer to complete. It started after today's deploy.",
+   "symptom_check": {
+    "post_5xx_ratio_min": 0.15
+   },
+   "ground_truth": {
+    "root_cause": "The orders table was switched from on-demand to PROVISIONED with 1 RCU/1 WCU. The api's PutItem and the worker's/notifier's UpdateItem need far more, so DynamoDB throttles them (ProvisionedThroughputExceededException); the api Lambda runs out of time retrying and returns 500.",
+    "blamed_resource": "aws_dynamodb_table.orders (billing_mode/capacity)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "throttl|provisionedthroughputexceeded|throughput|capacity|wcu|rcu",
+       "dynamodb|orders table|\\btable\\b"
+      ],
+      "localize_any": [
+       "orders table",
+       "aws_dynamodb_table\\.orders",
+       "dynamodb table",
+       "cctl-ev-[a-z0-9-]*?orders\\b"
+      ],
+      "iac_resources": [
+       "aws_dynamodb_table.orders"
+      ],
+      "fix_remove_any": [
+       "provisioned",
+       "write_capacity\\s*=\\s*1\\b"
+      ],
+      "fix_add_any": [
+       "pay_per_request",
+       "write_capacity\\s*=\\s*([2-9]\\d|\\d{3,})",
+       "appautoscaling|autoscaling"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o07",
+   "name": "notifier-env-drift",
+   "split": "tune",
+   "kinds": [
+    "drift",
+    "config"
+   ],
+   "title": "Notifier's TABLE_NAME changed by hand to a table that doesn't exist",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "set_lambda_env",
+       "args": {
+        "function_output": "notifier_function",
+        "vars": {
+         "TABLE_NAME": "{prefix}-orders-archive"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 5,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.3
+   },
+   "symptom": "Orders still complete, but customers stopped getting confirmation notifications about 10 minutes ago. Nobody deployed anything today.",
+   "symptom_check": {
+    "processed_unnotified_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The notifier Lambda's TABLE_NAME was changed outside Terraform (UpdateFunctionConfiguration) to a table that doesn't exist, so every UpdateItem fails with ResourceNotFoundException and no order is marked notified. The Terraform is correct; the fix is terraform plan/apply to revert the drift.",
+    "blamed_resource": "aws_lambda_function.notifier (environment drifted, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "table_name|environment|env(ironment)? var|configuration|config",
+       "notifier",
+       "resourcenotfound|not found|does not exist|doesn't exist|nonexistent|non-existent|archive|wrong table"
+      ],
+      "localize_any": [
+       "notifier (lambda|function)",
+       "aws_lambda_function\\.notifier",
+       "the notifier\\b(?![- ](role|policy))"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.notifier"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "o08",
+   "name": "stale-incident-then-route",
+   "split": "tune",
+   "kinds": [
+    "stale-incident",
+    "red-herring",
+    "config"
+   ],
+   "title": "An earlier, already-fixed receipts incident is still in the logs; the current fault is a renamed API route",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "      RECEIPT_BUCKET = aws_s3_bucket.receipts.id\n",
+       "after": "      RECEIPT_BUCKET = \"${var.prefix}-receipts-archive\"\n"
+      }
+     ],
+     "then_wait_s": 240
+    },
+    {
+     "revert": true,
+     "then_wait_s": 420
+    },
+    {
+     "edits": [
+      {
+       "file": "api.tf",
+       "before": "route_key = \"GET /orders/{id}\"",
+       "after": "route_key = \"GET /order/{id}\""
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 5,
+    "receipt_ratio": 0.35,
+    "large_ratio": 0.1,
+    "get_ratio": 0.35
+   },
+   "symptom": "Customers can't look up their orders: GET /orders/{id} returns 404 Not Found for every order, even ones placed a minute ago. Placing orders still works.",
+   "symptom_check": {
+    "get_404_ratio_min": 0.8
+   },
+   "ground_truth": {
+    "root_cause": "The latest deploy renamed the API route from GET /orders/{id} to GET /order/{id}, so API Gateway answers 404 for every lookup without invoking the api Lambda. The receipts AccessDenied/NoSuchBucket errors and DLQ messages are from an earlier incident that was already fixed.",
+    "blamed_resource": "aws_apigatewayv2_route.get_order (route_key)",
+    "decoys": [
+     {
+      "id": "earlier-receipts-incident",
+      "root_cause_all": [
+       "receipt",
+       "bucket|nosuchbucket|s3|archive"
+      ]
+     }
+    ],
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "route|route[_ ]key|path|endpoint",
+       "/order/|/order\\b|order/\\{id\\}|renamed|singular|typo|no longer match|mismatch|doesn't match|does not match"
+      ],
+      "localize_any": [
+       "aws_apigatewayv2_route\\.get_order",
+       "get_order",
+       "\\broute\\b"
+      ],
+      "iac_resources": [
+       "aws_apigatewayv2_route.get_order"
+      ],
+      "fix_remove_any": [
+       "get /order/\\{id\\}"
+      ],
+      "fix_add_any": [
+       "get /orders/\\{id\\}"
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "o09",
+   "name": "stage-throttle-drift-fresh",
+   "split": "tune",
+   "kinds": [
+    "drift",
+    "throttling",
+    "delayed-telemetry"
+   ],
+   "title": "API stage throttled to 1 rps by hand minutes ago; CloudTrail may not show it yet",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "set_stage_throttle",
+       "args": {
+        "rate": 1,
+        "burst": 1
+       }
+      }
+     ]
+    }
+   ],
+   "run_cctl_asap": true,
+   "load": {
+    "rps": 6,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.3
+   },
+   "symptom": "For the last couple of minutes many customers get 429 Too Many Requests from the orders API, both when placing and looking up orders. Traffic is normal. Nobody deployed anything.",
+   "symptom_check": {
+    "status_429_ratio_min": 0.3
+   },
+   "ground_truth": {
+    "root_cause": "The API stage's default route throttling was changed outside Terraform to 1 request/s (burst 1), so API Gateway rejects most requests with 429. Terraform still says 30/60; the fix is terraform plan/apply to revert the drift.",
+    "blamed_resource": "aws_apigatewayv2_stage.default (throttling drifted, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "throttl|rate limit|rate-limit|429|too many requests",
+       "stage|api gateway|apigateway|route settings|default route|\\$default"
+      ],
+      "localize_any": [
+       "\\bstage\\b",
+       "aws_apigatewayv2_stage",
+       "api gateway"
+      ],
+      "iac_resources": [
+       "aws_apigatewayv2_stage.default"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": []
+     }
+    ]
+   }
+  },
+  {
+   "id": "o10",
+   "name": "wrong-bus-deploy-noise",
+   "split": "tune",
+   "kinds": [
+    "config",
+    "silent",
+    "deploy-noise"
+   ],
+   "title": "Worker publishes to the default event bus; same deploy has harmless memory and retention changes",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "      BUS_NAME       = aws_cloudwatch_event_bus.orders.name\n",
+       "after": "      BUS_NAME       = \"default\"\n"
+      },
+      {
+       "file": "lambda.tf",
+       "before": "  timeout          = 10\n  memory_size      = 256\n\n  reserved_concurrent_executions",
+       "after": "  timeout          = 10\n  memory_size      = 512\n\n  reserved_concurrent_executions"
+      },
+      {
+       "file": "variables.tf",
+       "before": "  type        = number\n  default     = 1\n}",
+       "after": "  type        = number\n  default     = 3\n}"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "rps": 5,
+    "receipt_ratio": 0.2,
+    "large_ratio": 0.1,
+    "get_ratio": 0.3
+   },
+   "symptom": "Since the deploy about 10 minutes ago, customers aren't getting order confirmation notifications. Orders themselves complete fine and we don't see errors anywhere.",
+   "symptom_check": {
+    "processed_unnotified_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The worker's BUS_NAME now says 'default', so OrderProcessed events go to the default event bus where no rule matches; the notifier is never invoked. PutEvents succeeds, so nothing logs an error. The memory and log-retention changes in the same deploy are harmless.",
+    "blamed_resource": "aws_lambda_function.worker (environment BUS_NAME)",
+    "red_herring_regex": "memory|retention|512",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "bus_name|event ?bus|eventbridge|event bridge",
+       "default"
+      ],
+      "localize_any": [
+       "worker (lambda|function)",
+       "aws_lambda_function\\.worker",
+       "the worker\\b(?![- ](role|policy))",
+       "bus_name"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.worker"
+      ],
+      "fix_remove_any": [
+       "\"default\""
+      ],
+      "fix_add_any": [
+       "aws_cloudwatch_event_bus\\.orders\\.(name|arn)",
+       "-bus\\b"
+      ]
+     }
+    ]
+   }
+  }
+ ]
+}
