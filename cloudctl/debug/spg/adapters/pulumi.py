@@ -25,7 +25,12 @@ class PulumiAdapter(Adapter):
     def handles(self, rel: str, text: str) -> bool:
         if rel.endswith(code.CODE_SUFFIXES):
             return True
-        return rel.split("/")[-1] in ("Pulumi.yaml", "Pulumi.yml", "Main.yaml") and "resources:" in text
+        base = rel.split("/")[-1]
+        if base in ("Pulumi.yaml", "Pulumi.yml"):
+            return True
+        if base.startswith("Pulumi.") and base.endswith((".yaml", ".yml")):
+            return "config:" in text          # a stack's config: Pulumi.<stack>.yaml
+        return base == "Main.yaml" and "resources:" in text
 
     def owner_at(self, rel: str, text: str, line: int) -> SourceOwner | None:
         if rel.endswith(code.CODE_SUFFIXES):
@@ -35,7 +40,8 @@ class PulumiAdapter(Adapter):
             rest = [x for x in p[2:] if x != "properties"]
             return SourceOwner(p[1], ".".join(rest), line, line)
         if len(p) >= 2 and p[0] == "config":
-            return SourceOwner(f"config.{p[1]}", ".".join(p[2:]), line, line, kind="param")
+            key = p[1].split(":")[-1]          # stack config keys are namespaced: orders:prefix
+            return SourceOwner(f"config.{key}", ".".join(p[2:]), line, line, kind="param")
         return None
 
     def readers(self, files: dict[str, str], address: str) -> list[str]:

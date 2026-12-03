@@ -19,9 +19,9 @@ from pathlib import Path
 # Setting kinds, from the key names in a setting path or resource type.
 KINDS = [
     ("permission", r"polic|statement|action|principal|permission|role|grant|acl|rbac|iam"),
-    ("network", r"route|cidr|port|security_?group|ingress|egress|subnet|vpc|firewall|nat|gateway_id|endpoint_?type|dns"),
     ("event_routing", r"event_?pattern|detail-?type|event_?source|source_?arn|trigger|notification|eventbridge|"
                       r"subscription|filter|rule\b|\bstate\b|enabled|schedule|route_?key|target"),
+    ("network", r"route|cidr|port|security_?group|ingress|egress|subnet|vpc|firewall|nat|gateway_id|endpoint_?type|dns"),
     ("throttling", r"throttl|rate_?limit|burst|quota"),
     ("timeout", r"timeout|(?<![a-z])ttl|deadline|retention_?seconds|visibility"),
     ("capacity", r"concurren|memory|cpu|count|capacity|billing|size|throughput|replicas|instances|scale|sku|tier"),

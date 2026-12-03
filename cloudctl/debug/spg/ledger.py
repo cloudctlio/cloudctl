@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 
 from cloudctl.debug.spg import refgraph
-from cloudctl.debug.spg.model import REFUTED, UNVERIFIED, VERIFIED, Claim, Delta, Verdict
+from cloudctl.debug.spg.model import PARAM_PREFIXES, REFUTED, UNVERIFIED, VERIFIED, Claim, Delta, Verdict
 from cloudctl.debug.spg.signatures import SignatureModel, setting_kind
 
 _HARMLESS = re.compile(r"harmless|unrelated|red herring|not the cause|not related|benign|noise|cosmetic|"
@@ -52,6 +52,8 @@ def value_tokens(v) -> list[str]:
     for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.:/*@-]*[A-Za-z0-9*]|[A-Za-z]{3,}", s):
         t = t.strip("-./:*")
         parts = [t] + ([p for p in re.split(r"://|/", t) if p and p != t] if ("/" in t) else [])
+        if "." in t and not re.match(r"^[\d.:]+$", t) and "/" not in t:
+            parts.append(t.split(".")[-1])
         for t in parts:
             _keep(t, out)
     return list(dict.fromkeys(out))
@@ -81,7 +83,10 @@ def ref_names(v) -> list[str]:
 
 def _num(v) -> str | None:
     s = str(v).strip().strip('"') if v is not None else ""
-    return s if _NUM.match(s) else None
+    if _NUM.match(s):
+        return s
+    nums = re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])", s)
+    return nums[0] if len(nums) == 1 else None
 
 
 def _key_phrases(setting: str) -> list[str]:
@@ -93,13 +98,25 @@ def _key_phrases(setting: str) -> list[str]:
     return [o for o in dict.fromkeys(out) if o]
 
 
-def _resource_words(address: str) -> tuple[str, list[str]]:
-    name = refgraph.short_name(address).lower()
-    rtype = address.split(".")[0].lower() if "." in address else ""
+def _camel(s: str) -> list[str]:
+    return [w.lower() for w in re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", s or "")]
+
+
+def _resource_words(address: str, rtype: str = "") -> tuple[str, list[str]]:
+    """(name phrase, type words). CDK/Pulumi ids are split on case
+    (WorkerTrigger -> 'worker trigger'); type words come from a Terraform
+    type or a construct class (lambda_.EventSourceMapping -> event source mapping)."""
+    raw = refgraph.short_name(address)
+    name = " ".join(_camel(raw)) if re.search(r"[a-z][A-Z]", raw) else raw.lower()
+    t = (address.split(".")[0] if "." in address and "/" not in address else "") + " " + (rtype or "")
+    t = t.lower()
     tw: list[str] = []
     for k, words in _TYPE_WORDS.items():
-        if k in rtype:
+        if k in t.replace(".", "_"):
             tw += words
+    cls = (rtype or "").split(".")[-1]
+    if cls and not cls.startswith("aws_"):
+        tw += [w for w in _camel(cls) if len(w) >= 3 and w not in ("cfn",)]
     return name, list(dict.fromkeys(tw))
 
 
@@ -110,7 +127,7 @@ def _hit(text: str, phrase: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){p}(?![a-z0-9])", text, re.I) is not None
 
 
-def link_text(text: str, deltas: list[Delta]) -> list[tuple[Delta, float, list[str], bool]]:
+def link_text(text: str, deltas: list[Delta], rtypes: dict[str, str] | None = None) -> list[tuple[Delta, float, list[str], bool]]:
     """Score how strongly a diagnosis names each change. Returns (delta,
     score, reasons, called_harmless), best first. A value the change
     introduced counts most; the setting name next; the resource last."""
@@ -144,7 +161,7 @@ def link_text(text: str, deltas: list[Delta]) -> list[tuple[Delta, float, list[s
             score += 3.0
             why.append(f"names the change {nb} -> {na}")
         if d.setting == "(resource)":
-            _, tw = _resource_words(d.address)
+            _, tw = _resource_words(d.address, (rtypes or {}).get(d.address, ""))
             for w in tw:
                 in_s = [x for x in sents if _hit(x, w)]
                 if in_s:
@@ -152,29 +169,44 @@ def link_text(text: str, deltas: list[Delta]) -> list[tuple[Delta, float, list[s
                     why.append(f"names the {w} that is gone")
                     break
         key = d.setting
-        if d.address.startswith(("var.", "local.", "param.")) and d.setting in ("default", "value", "(declaration)", ""):
+        if d.address.startswith(PARAM_PREFIXES) and d.setting in ("default", "value", "(declaration)", ""):
             key = d.address.split(".", 1)[1]
         for ph in _key_phrases(key):
             count(ph, 2.0, "names the setting")
             if any(w.startswith("names the setting") for w in why):
                 break
         for r in d.resources or [d.address]:
-            name, tw = _resource_words(r)
+            name, tw = _resource_words(r, (rtypes or {}).get(r, ""))
+            words = name.split()
             if _hit(text, name):
                 count(name, 1.0, "names the resource")
-                if any(_hit(text, w) for w in tw):
-                    score += 0.5
-                break
+            elif len(words) > 1 and all(_hit(text, w) for w in words):
+                score += 0.7
+                why.append(f"names '{name}' in parts")
+            else:
+                continue
+            if any(_hit(text, w) for w in tw):
+                score += 0.5
+            break
+        else:
+            for r in d.resources or [d.address]:
+                rt = (rtypes or {}).get(r, "")
+                cls = _camel(rt.split(".")[-1]) if rt and not rt.startswith("aws_") else []
+                if len(cls) >= 2 and _hit(text, " ".join(cls)):
+                    score += 1.0
+                    why.append(f"names the resource type '{' '.join(cls)}'")
+                    break
         harmless = harmless_hits > 0 and score < 3.0
         out.append((d, score, why, harmless))
     return sorted(out, key=lambda x: -x[1])
 
 
-def propose_claims(text: str, deltas: list[Delta], min_score: float = 2.0, keep: float = 0.5) -> tuple[list[Claim], list[Delta]]:
+def propose_claims(text: str, deltas: list[Delta], min_score: float = 2.0, keep: float = 0.4,
+                   rtypes: dict[str, str] | None = None) -> tuple[list[Claim], list[Delta]]:
     """Claims the diagnosis makes: each change it names strongly enough
     becomes its own claim (a diagnosis may name two faults). Returns
     (claims, changes it called harmless)."""
-    scored = link_text(text, deltas)
+    scored = link_text(text, deltas, rtypes)
     if not scored:
         return [], []
     top = max(s for _, s, _, h in scored if not h) if any(not h for _, _, _, h in scored) else 0.0
@@ -246,9 +278,9 @@ def entry_points(text: str, decls: dict[str, dict]) -> list[str]:
     word), as places the failure was seen."""
     out = []
     for a in decls:
-        if a.startswith(("var.", "local.", "data.", "param.", "output")):
+        if a.startswith(PARAM_PREFIXES + ("data.", "output")):
             continue
-        name, tw = _resource_words(a)
+        name, tw = _resource_words(a, decls[a].get("rtype", ""))
         if len(name) >= 3 and _hit(text, name) and (not tw or any(_hit(text, w) for w in tw)):
             out.append(a)
     return out

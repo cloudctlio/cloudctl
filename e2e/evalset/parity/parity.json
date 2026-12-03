@@ -1,0 +1,56 @@
+{
+  "about": "The orders faults as edits to the same app in AWS CDK (Python) and Pulumi (Python). Each entry gives the edit per tool and the construct each Terraform address maps to. spg_parity.py checks that SPG blames the same resource and setting kind and picks the same fix direction in every tool. These apps are not synthesized or deployed here (no cdk or pulumi binary in the sandbox).",
+  "apps": {"cdk": "orders-cdk", "pulumi": "orders-pulumi"},
+  "addresses": {
+    "aws_iam_role_policy.worker": {"cdk": "WorkerPolicy", "pulumi": "worker_policy"},
+    "aws_iam_role.worker": {"cdk": "WorkerRole", "pulumi": "worker_role"},
+    "aws_lambda_function.worker": {"cdk": "Worker", "pulumi": "worker"},
+    "aws_lambda_function.api": {"cdk": "Api", "pulumi": "api"},
+    "aws_lambda_function.notifier": {"cdk": "Notifier", "pulumi": "notifier"},
+    "aws_lambda_event_source_mapping.worker": {"cdk": "WorkerTrigger", "pulumi": "worker_trigger"},
+    "aws_cloudwatch_event_rule.order_processed": {"cdk": "OrderProcessed", "pulumi": "order_processed"},
+    "aws_dynamodb_table.orders": {"cdk": "OrdersTable", "pulumi": "orders"},
+    "aws_apigatewayv2_route.get_order": {"cdk": "GetOrder", "pulumi": "get_order"},
+    "aws_apigatewayv2_stage.default": {"cdk": "DefaultStage", "pulumi": "default"}
+  },
+  "faults": {
+    "o01": {
+      "cdk": [{"file": "orders/orders_stack.py", "before": "arn_for_objects(\"receipts/*\")", "after": "arn_for_objects(\"invoices/*\")"}],
+      "pulumi": [{"file": "__main__.py", "before": "\"Resource\": f\"{a[1]}/receipts/*\",", "after": "\"Resource\": f\"{a[1]}/invoices/*\","}]
+    },
+    "o02": {
+      "cdk": [{"file": "cdk.json", "before": "\"worker_reserved_concurrency\": -1", "after": "\"worker_reserved_concurrency\": 1"}],
+      "pulumi": [{"file": "Pulumi.yaml", "before": "    type: integer\n    default: -1", "after": "    type: integer\n    default: 1"}]
+    },
+    "o03": {
+      "cdk": [{"file": "orders/orders_stack.py", "before": "                \"QUEUE_URL\": queue.queue_url,\n", "after": "                \"QUEUE_URL\": f\"https://sqs.{self.region}.amazonaws.com/{self.account}/{prefix}-orders-v2\",\n                \"CACHE_ENDPOINT\": \"redis://127.0.0.1:6379\",\n"}],
+      "pulumi": [{"file": "__main__.py", "before": "            \"QUEUE_URL\": orders_queue.url,\n", "after": "            \"QUEUE_URL\": f\"https://sqs.us-east-1.amazonaws.com/{account_id}/{prefix}-orders-v2\",\n            \"CACHE_ENDPOINT\": \"redis://127.0.0.1:6379\",\n"}]
+    },
+    "o04": {
+      "cdk": [{"file": "orders/orders_stack.py", "before": "            handler=\"worker.handler\",\n            code=lambda_.Code.from_asset(\"../../apps/orders/src\"),\n            timeout=Duration.seconds(10),", "after": "            handler=\"worker.handler\",\n            code=lambda_.Code.from_asset(\"../../apps/orders/src\"),\n            timeout=Duration.seconds(2),"},
+              {"file": "orders/orders_stack.py", "before": "detail_type=[\"OrderProcessed\"]", "after": "detail_type=[\"OrderCompleted\"]"}],
+      "pulumi": [{"file": "__main__.py", "before": "    handler=\"worker.handler\",\n    code=code,\n    timeout=10,", "after": "    handler=\"worker.handler\",\n    code=code,\n    timeout=2,"},
+                 {"file": "__main__.py", "before": "\"detail-type\": [\"OrderProcessed\"]", "after": "\"detail-type\": [\"OrderCompleted\"]"}]
+    },
+    "o06": {
+      "cdk": [{"file": "orders/orders_stack.py", "before": "            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,\n", "after": "            billing_mode=dynamodb.BillingMode.PROVISIONED,\n            read_capacity=1,\n            write_capacity=1,\n"}],
+      "pulumi": [{"file": "__main__.py", "before": "    billing_mode=\"PAY_PER_REQUEST\",\n", "after": "    billing_mode=\"PROVISIONED\",\n    read_capacity=1,\n    write_capacity=1,\n"}]
+    },
+    "o08": {
+      "cdk": [{"file": "orders/orders_stack.py", "before": "route_key=\"GET /orders/{id}\"", "after": "route_key=\"GET /order/{id}\""}],
+      "pulumi": [{"file": "__main__.py", "before": "route_key=\"GET /orders/{id}\"", "after": "route_key=\"GET /order/{id}\""}]
+    },
+    "o10": {
+      "cdk": [{"file": "orders/orders_stack.py", "before": "                \"BUS_NAME\": bus.event_bus_name,\n", "after": "                \"BUS_NAME\": \"default\",\n"},
+              {"file": "orders/orders_stack.py", "before": "            timeout=Duration.seconds(10),\n            memory_size=256,\n            reserved_concurrent_executions", "after": "            timeout=Duration.seconds(10),\n            memory_size=512,\n            reserved_concurrent_executions"},
+              {"file": "cdk.json", "before": "\"log_retention_days\": 1", "after": "\"log_retention_days\": 3"}],
+      "pulumi": [{"file": "__main__.py", "before": "            \"BUS_NAME\": bus.name,\n", "after": "            \"BUS_NAME\": \"default\",\n"},
+                 {"file": "__main__.py", "before": "    timeout=10,\n    memory_size=256,\n    reserved_concurrent_executions", "after": "    timeout=10,\n    memory_size=512,\n    reserved_concurrent_executions"},
+                 {"file": "Pulumi.yaml", "before": "    type: integer\n    default: 1", "after": "    type: integer\n    default: 3"}]
+    },
+    "o05": {"drift": [{"tf": "aws_lambda_event_source_mapping.worker", "setting": {"cdk": "enabled", "pulumi": "enabled"}, "before": true, "after": false}]},
+    "o07": {"drift": [{"tf": "aws_lambda_function.notifier", "setting": {"cdk": "environment.TABLE_NAME", "pulumi": "environment.variables.TABLE_NAME"}, "before": "table.table_name", "after": "cctl-ev-o07-orders-archive"}]},
+    "o09": {"drift": [{"tf": "aws_apigatewayv2_stage.default", "setting": {"cdk": "default_route_settings.throttling_rate_limit", "pulumi": "default_route_settings.throttling_rate_limit"}, "before": 30, "after": 1},
+                      {"tf": "aws_apigatewayv2_stage.default", "setting": {"cdk": "default_route_settings.throttling_burst_limit", "pulumi": "default_route_settings.throttling_burst_limit"}, "before": 60, "after": 1}]}
+  }
+}

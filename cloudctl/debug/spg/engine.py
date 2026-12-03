@@ -75,7 +75,8 @@ def analyze(iac_root: str | Path, diagnosis_text: str = "", symptom: str = "", b
     decls = refgraph.declarations(adapters, new_files) if adapters else {}
     graph = refgraph.edges(decls) if decls else {}
     text = "\n".join(t for t in (diagnosis_text, symptom) if t)
-    claims, harmless = ledger.propose_claims(diagnosis_text or symptom, deltas)
+    rtypes = {a: x.get("rtype", "") for a, x in decls.items()}
+    claims, harmless = ledger.propose_claims(diagnosis_text or symptom, deltas, rtypes=rtypes)
     kernel = ledger.Kernel(deltas, graph, signatures, onset, ledger.entry_points(text, decls), decls)
     res.claims = claims
     for c in claims:

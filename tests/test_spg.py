@@ -257,3 +257,33 @@ def test_signature_model_learns_and_round_trips(tmp_path):
     assert m.agrees("completely unrelated words", "permission") is None
     m.save(tmp_path / "s.json")
     assert SignatureModel.load(tmp_path / "s.json").to_dict() == m.to_dict()
+
+
+def test_cdk_context_and_pulumi_config_are_params_with_readers(tmp_path):
+    cdk_b = {"cdk.json": '{\n  "app": "python3 app.py",\n  "context": {\n    "conc": -1\n  }\n}\n',
+             "stack.py": 'conc = self.node.try_get_context("conc")\nfn = lambda_.Function(self, "Worker",\n'
+                         '    reserved_concurrent_executions=conc,\n)\n'}
+    cdk_a = {**cdk_b, "cdk.json": cdk_b["cdk.json"].replace("-1", "1")}
+    (d,) = diff_sources(_write(tmp_path / "ca", cdk_a), _write(tmp_path / "cb", cdk_b))[0]
+    assert d.address == "context.conc" and d.resources == ["Worker"]
+    pb = {"Pulumi.yaml": "name: o\nruntime: python\nconfig:\n  conc:\n    type: integer\n    default: -1\n",
+          "__main__.py": 'conc = cfg.get_int("conc")\nfn = aws.lambda_.Function("worker",\n'
+                         '    reserved_concurrent_executions=conc,\n)\n'}
+    pa = {**pb, "Pulumi.yaml": pb["Pulumi.yaml"].replace("-1", "1")}
+    (d,) = diff_sources(_write(tmp_path / "pa", pa), _write(tmp_path / "pb", pb))[0]
+    assert d.address == "config.conc" and d.resources == ["worker"]
+
+
+def test_parity_same_fix_in_terraform_cdk_and_pulumi():
+    sys.path.insert(0, str(Path(__file__).parents[1] / "e2e" / "evalset"))
+    import spg_parity
+    res = spg_parity.run()
+    assert res["same"] == res["n"] and all(v == res["n"] for v in res["right"].values())
+
+
+def test_offline_bench_holds():
+    sys.path.insert(0, str(Path(__file__).parents[1] / "e2e" / "evalset"))
+    import spg_bench
+    s = spg_bench.run(None, None)["summary"]["all"]
+    assert s["controls_clean_spg"] == s["controls"]
+    assert s["spg_pass"] >= 25 and s["spg_target"] >= 26

@@ -1,0 +1,8 @@
+{
+  "app": "python3 app.py",
+  "context": {
+    "prefix": "cctl-ev-orders",
+    "worker_reserved_concurrency": -1,
+    "log_retention_days": 1
+  }
+}

@@ -1,0 +1,13 @@
+name: orders
+runtime: python
+description: The orders app (e2e/evalset/apps/orders) in Pulumi, Python.
+config:
+  prefix:
+    type: string
+    default: cctl-ev-orders
+  worker_reserved_concurrency:
+    type: integer
+    default: -1
+  log_retention_days:
+    type: integer
+    default: 1

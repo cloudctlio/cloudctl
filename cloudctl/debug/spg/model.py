@@ -11,6 +11,10 @@ IAC_CHANGE = "iac_change"        # changed in IaC source since the last healthy 
 OUT_OF_BAND = "out_of_band"      # live differs from what the IaC declares
 UNKNOWN = "unknown"
 
+# Addresses that are inputs, not resources: their change acts through the
+# resources that read them (Delta.affects).
+PARAM_PREFIXES = ("var.", "local.", "param.", "context.", "config.", "globals.")
+
 VERIFIED, REFUTED, UNVERIFIED = "verified", "refuted", "unverified"
 PROVEN = VERIFIED  # older name
 
@@ -58,7 +62,7 @@ class Delta:
     @property
     def resources(self) -> list[str]:
         """The real resources this change acts on."""
-        if self.address.startswith(("var.", "local.")):
+        if self.address.startswith(PARAM_PREFIXES):
             return list(self.affects)
         return [self.address]
 

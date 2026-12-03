@@ -113,13 +113,24 @@ class CDKAdapter(Adapter):
         return (root / "cdk.json").exists()
 
     def handles(self, rel: str, text: str) -> bool:  # noqa: ARG002
+        if rel in ("cdk.json", "cdk.context.json"):
+            return True
         return rel.endswith(code.CODE_SUFFIXES) and not rel.startswith("cdk.out/")
 
     def owner_at(self, rel: str, text: str, line: int) -> SourceOwner | None:
+        if rel in ("cdk.json", "cdk.context.json"):
+            # context values the app reads with try_get_context(...)
+            p = json_paths(text).get(line) or []
+            if rel == "cdk.json" and len(p) >= 2 and p[0] == "context":
+                return SourceOwner(f"context.{p[1]}", ".".join(p[2:]), line, line, kind="param")
+            if rel == "cdk.context.json" and p:
+                return SourceOwner(f"context.{p[0]}", ".".join(p[1:]), line, line, kind="param")
+            return None
         return code.owner_at(text, line)
 
     def readers(self, files: dict[str, str], address: str) -> list[str]:
-        return code.readers(files, address)
+        name = address.split(".", 1)[1] if address.startswith("context.") else address
+        return code.readers(files, name)
 
     def construct_paths(self, root: Path) -> dict[str, str]:
         """aws:cdk:path -> logical id, from the synthesized templates."""
