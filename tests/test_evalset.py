@@ -268,3 +268,77 @@ class TestDrivers:
         assert ok and facts["no_result_row"] == 4
         d.act("disable_rule", {})
         assert ev.describe_rule(Name="t-uploads")["State"] == "DISABLED"
+
+
+class TestEmulatorDiff:
+    """The emulator check compares plans by attribute and ignores the emulator's own noise."""
+
+    def _plan(self, *changes):
+        return {"resource_changes": [
+            {"address": a, "mode": "managed", "change": {"actions": acts, "before": b, "after": af, "after_unknown": {}}}
+            for a, acts, b, af in changes]}
+
+    def test_json_whitespace_is_not_a_change(self):
+        import emulator  # noqa: PLC0415
+        p = self._plan(("aws_sqs_queue.jobs", ["update"],
+                        {"redrive_policy": '{"maxReceiveCount":3}', "visibility_timeout_seconds": 30},
+                        {"redrive_policy": '{ "maxReceiveCount": 3 }', "visibility_timeout_seconds": 5}))
+        assert emulator.changed_attrs(p) == {("aws_sqs_queue.jobs", "visibility_timeout_seconds")}
+
+    def test_create_delete_and_noop(self):
+        import emulator  # noqa: PLC0415
+        p = self._plan(("aws_route.internet", ["create"], None, {"x": 1}),
+                       ("aws_vpc.main", ["no-op"], {"x": 1}, {"x": 1}),
+                       ("aws_ecs_service.worker", ["update"], {"desired_count": 0, "tags_all": {}},
+                        {"desired_count": 1, "tags_all": {"a": "b"}}))
+        assert emulator.changed_attrs(p) == {("aws_route.internet", "*"), ("aws_ecs_service.worker", "desired_count")}
+        assert emulator.addresses(emulator.changed_attrs(p)) == {"aws_route.internet", "aws_ecs_service.worker"}
+
+    def test_empty_equals_null(self):
+        import emulator  # noqa: PLC0415
+        p = self._plan(("aws_ecs_service.worker", ["update"], {"availability_zone_rebalancing": None, "ordered": []},
+                        {"availability_zone_rebalancing": "", "ordered": []}))
+        assert emulator.changed_attrs(p) == set()
+
+    def test_override_points_every_service_at_the_emulator(self):
+        import emulator  # noqa: PLC0415
+        e = emulator.Emulator("us-east-1", port=4599)
+        txt = e.override_tf()
+        for svc in ("lambda", "sqs", "ecs", "sfn", "sts", "iam"):
+            assert f'{svc}' in txt
+        assert txt.count("http://127.0.0.1:4599") == len(emulator.SERVICES) - 1
+        env = e.env({"AWS_PROFILE": "prod", "AWS_SESSION_TOKEN": "x", "PATH": "/bin"})
+        assert "AWS_PROFILE" not in env and "AWS_SESSION_TOKEN" not in env
+        assert env["AWS_ENDPOINT_URL"] == "http://127.0.0.1:4599" and env["PATH"] == "/bin"
+
+
+class TestLeftovers:
+    """Teardown must not report ECS's INACTIVE remains as leftovers (found by the emulator check)."""
+
+    @pytest.fixture(autouse=True)
+    def _aws(self, monkeypatch):
+        moto = pytest.importorskip("moto")
+        for k, v in (("AWS_ACCESS_KEY_ID", "testing"), ("AWS_SECRET_ACCESS_KEY", "testing"),
+                     ("AWS_DEFAULT_REGION", "us-east-1")):
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("AWS_PROFILE", raising=False)
+        with moto.mock_aws():
+            yield
+
+    def test_inactive_ecs_is_not_a_leftover(self):
+        import boto3
+        import evalset
+        ecs = boto3.client("ecs", region_name="us-east-1")
+        tags = [{"key": "project", "value": "cctl-evalset"}, {"key": "eval_run", "value": "r1"}]
+        ecs.create_cluster(clusterName="c", tags=tags)
+        td = ecs.register_task_definition(family="f", containerDefinitions=[{"name": "a", "image": "i", "memory": 128}],
+                                          tags=tags)["taskDefinition"]["taskDefinitionArn"]
+        ecs.create_service(cluster="c", serviceName="s", taskDefinition=td, desiredCount=0, tags=tags)
+        assert len(evalset.tagged_leftovers("r1")) == 3
+        ecs.delete_service(cluster="c", service="s", force=True)
+        ecs.deregister_task_definition(taskDefinition=td)
+        ecs.delete_cluster(cluster="c")
+        assert evalset.tagged_leftovers("r1") == []
+        sqs = boto3.client("sqs", region_name="us-east-1")
+        sqs.create_queue(QueueName="q", tags={"project": "cctl-evalset", "eval_run": "r1"})
+        assert len(evalset.tagged_leftovers("r1")) == 1

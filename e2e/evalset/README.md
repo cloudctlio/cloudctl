@@ -79,10 +79,31 @@ is the point of repeating them.
 With 30 faults the range is wide (about ±15 points at 80%). It's honest about
 that instead of reporting one number.
 
+## Emulator check (before any live recording)
+
+`python evalset.py emulate` runs every fault against a local AWS emulator (moto's
+server mode, in-process, no Docker, no AWS account): fresh empty account per fault,
+deploy the app, inject the fault (edits, reverts and driver actions; waits are
+skipped), check that the fault landed, destroy, and check nothing is left in state
+or tagged with the run.
+
+"Landed" means: a plan of the healthy files against the injected deployment changes
+at least one of the IaC resources each ground-truth fault names (after ignoring
+whatever a plan shows right after a clean deploy, which is the emulator's own
+noise). A control must change nothing. Drift that a plan can't see is a warning,
+not a failure.
+
+It checks the **harness only**. The emulator runs no Lambda or ECS code, enforces
+no IAM and writes no CloudTrail, logs or metrics, so it sends no traffic, sees no
+symptom and never runs cctl. A pass here says the fault deploys, injects and tears
+down; only a live recording says what cctl makes of it. Needs
+`pip install "moto[server]>=5"`. Results go to `runs/emulator/`.
+
 ## Commands
 
 ```
 python evalset.py validate               # offline: all edits apply/revert, terraform validate + fmt
+python evalset.py emulate                # offline: deploy/inject/teardown each fault in a local emulator
 python evalset.py preflight              # AWS identity, Lambda headroom, cctl found
 python evalset.py record --app orders    # live, about 20-30 min per fault
 python evalset.py record o06 w02         # just these
@@ -103,10 +124,10 @@ another model.
 
 ```
 cd ~/cloudctl-e2e && git fetch origin && git checkout test/evalset
-source .venv/Scripts/activate && pip install -e .
+source .venv/Scripts/activate && pip install -e . "moto[server]>=5"
 export PYTHONUTF8=1 AWS_PROFILE=AdministratorAccess-866018956458 AWS_REGION=us-east-1
 export TERRAFORM_BIN=/c/Users/haris/bin/terraform1.exe
-cd e2e/evalset && python evalset.py validate && python evalset.py preflight
+cd e2e/evalset && python evalset.py validate && python evalset.py emulate && python evalset.py preflight
 python evalset.py record --app orders 2>&1 | tee -a record-orders.log
 ```
 

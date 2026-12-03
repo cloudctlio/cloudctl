@@ -7,6 +7,7 @@ results while changing cctl; check it only to see whether a change generalizes.
 
   python evalset.py list                         the faults, by app, split and kind
   python evalset.py validate                     offline: every fault's edits apply, revert and pass terraform validate/fmt
+  python evalset.py emulate [ids|--app A]        offline: deploy, inject, check and tear down each fault in a local AWS emulator (harness check, not cctl)
   python evalset.py preflight                    tools, AWS identity, Lambda concurrency headroom (needs AWS)
   python evalset.py record [ids|--app A|--split S]   live: fresh stack per fault -> inject -> cctl -> sweep -> destroy
   python evalset.py replay [ids] --runs 3        offline: rerun cctl on each recording 3 times (model calls only)
@@ -44,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import catalog  # noqa: E402
 import score as scorer  # noqa: E402
+import emulator  # noqa: E402
 from drivers import get_driver  # noqa: E402
 from leakguard import LeakGuard  # noqa: E402
 
@@ -439,6 +441,166 @@ def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
     return row
 
 
+# ── emulator check (harness only) ─────────────────────────────────────────────
+
+def plan_changes(iac: Path, prefix: str, tflog: Path) -> set:
+    """What a plan of the files in iac would change, as (address, attribute) pairs."""
+    tf(iac, "plan", "-input=false", "-no-color", "-lock=false", "-out=emu.tfplan", *tf_vars(prefix), logf=tflog)
+    raw = tf(iac, "show", "-json", "emu.tfplan", capture=True)
+    (iac / "emu.tfplan").unlink(missing_ok=True)
+    return emulator.changed_attrs(json.loads(raw or "{}"))
+
+
+def emulate_one(f: catalog.Fault, emu: "emulator.Emulator") -> dict:
+    """Deploy, inject, check the fault landed where the ground truth says, tear down.
+    Never runs cctl, sends no traffic and waits out no then_wait_s."""
+    d = RUNS / "emulator" / f.id
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    prefix = new_prefix(f.id)
+    iac, tflog = d / "iac", d / "terraform.log"
+    gt = f.gt
+    res: dict = {"fault": f.id, "app": f.app, "prefix": prefix, "steps": {}, "problems": [], "notes": [],
+                 "not_checked": ["traffic and symptom (the emulator runs no Lambda or ECS code)",
+                                 "IAM enforcement, CloudTrail, logs and metrics (not emulated)"]}
+    steps, problems, notes = res["steps"], res["problems"], res["notes"]
+    not_modeled: list[str] = res.setdefault("not_modeled", [])
+    t0 = time.time()
+    deployed = False
+    try:
+        emu.reset()
+        catalog.copy_app(f.app, iac)
+        emu.write_override(iac)
+        tf(iac, "init", "-input=false", "-no-color", logf=tflog)
+        tf(iac, "apply", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+        deployed = True
+        steps["deploy"] = "ok"
+        out = tf_outputs(iac)
+        # Whatever a plan shows right after a clean deploy is the emulator's own noise.
+        noise = plan_changes(iac, prefix, tflog)
+        if noise:
+            notes.append("emulator noise ignored: " + ", ".join(sorted(f"{a}.{k}" for a, k in noise)))
+
+        drv = get_driver(f.app)(out, REGION, f.load, prefix)
+        originals: list = []
+        for i, ph in enumerate(f.phases):
+            if ph.get("revert"):
+                catalog.revert(iac, originals)
+                originals = []
+                tf(iac, "apply", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+            if ph.get("edits"):
+                got = catalog.apply_edits(iac, ph["edits"])
+                seen = {n for n, _ in originals}
+                originals += [(n, t) for n, t in got if n not in seen]
+                tf(iac, "apply", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+            for act in ph.get("aws", []):
+                before = set(emulator.NOT_IMPLEMENTED)
+                try:
+                    drv.act(act["action"], act.get("args", {}))
+                except Exception as exc:  # noqa: BLE001
+                    gap = sorted(emulator.NOT_IMPLEMENTED - before)
+                    if gap:
+                        not_modeled.append(f"driver action {act['action']}: the emulator doesn't implement "
+                                           + "; ".join(gap))
+                    else:
+                        problems.append(f"phase {i + 1}: driver action {act['action']} failed: "
+                                        f"{type(exc).__name__}: {exc}"[:400])
+        steps["inject"] = "failed" if problems else ("not modeled" if not_modeled else "ok")
+
+        # Did the fault land? Compare the deployed state against the healthy files.
+        injected = {n: (iac / n).read_text(encoding="utf-8") for n, _ in originals}
+        if originals:
+            catalog.revert(iac, originals)
+        try:
+            diff = plan_changes(iac, prefix, tflog) - noise
+        finally:
+            for n, t in injected.items():
+                (iac / n).write_bytes(t.encode("utf-8"))
+        res["fault_diff"] = sorted(f"{a}.{k}" for a, k in diff)
+        changed = emulator.addresses(diff)
+        if not_modeled:
+            steps["fault_visible"] = "skipped"
+        elif gt.get("expect_no_fault"):
+            steps["fault_visible"] = "ok" if not diff else "failed"
+            if diff:
+                problems.append("control fault changed resources: " + ", ".join(res["fault_diff"]))
+        else:
+            missing = [g for g in gt.get("faults", []) if not changed & set(g["iac_resources"])]
+            # Noise on a ground-truth resource means the emulator doesn't round-trip that
+            # attribute, so it can't show the fault either way.
+            blind = sorted(f"{a}.{k}" for a, k in noise
+                           if any(a in g["iac_resources"] for g in missing))
+            missing = [g.get("id", "?") for g in missing]
+            if not missing:
+                steps["fault_visible"] = "ok"
+            elif blind:
+                steps["fault_visible"] = "skipped"
+                not_modeled.append(f"the emulator doesn't report {', '.join(blind)} back as deployed, "
+                                   f"so it can't show fault {', '.join(missing)}")
+            elif gt.get("expect_no_iac_change"):
+                # Out-of-band drift some resources hide from a plan; the API call itself succeeded.
+                steps["fault_visible"] = "not visible to terraform plan"
+                notes.append(f"drift for {', '.join(missing)} is not visible to a terraform plan in the emulator")
+            else:
+                steps["fault_visible"] = "failed"
+                problems.append(f"no change to the ground-truth IaC resources for {', '.join(missing)}; "
+                                f"changed: {', '.join(sorted(changed)) or 'nothing'}")
+    except Exception as exc:  # noqa: BLE001
+        problems.append(f"{type(exc).__name__}: {exc}"[:600])
+    finally:
+        if deployed or (iac / "terraform.tfstate").exists():
+            try:
+                tf(iac, "destroy", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+                left = tf(iac, "state", "list", capture=True).split()
+                tagged = tagged_leftovers(prefix)
+                steps["teardown"] = "ok" if not (left or tagged) else "leaked"
+                if left or tagged:
+                    problems.append(f"teardown left {len(left)} in state and {len(tagged)} tagged: "
+                                    + ", ".join((left + tagged)[:8]))
+            except Exception as exc:  # noqa: BLE001
+                steps["teardown"] = "failed"
+                problems.append(f"teardown: {type(exc).__name__}: {exc}"[:400])
+    res["seconds"] = round(time.time() - t0)
+    res["verdict"] = ("fail" if problems else "skip" if not_modeled
+                      else "warn" if any("not visible" in n for n in notes) else "pass")
+    write_json(d / "result.json", res)
+    return res
+
+
+def cmd_emulate(a) -> int:
+    fs = select(a)
+    emu = emulator.Emulator(REGION, port=a.port)
+    # Everything in this process now talks to the emulator: Terraform, boto3 and the drivers.
+    saved = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(emu.env(saved))
+    rows = []
+    try:
+        with emu:
+            log(f"emulator at {emu.url}; checking {len(fs)} faults (deploy, inject, fault landed, teardown)")
+            for f in fs:
+                r = emulate_one(f, emu)
+                rows.append(r)
+                st = " ".join(f"{k}={v}" for k, v in r["steps"].items())
+                log(f"{f.id}: {r['verdict'].upper():4} {st} ({r['seconds']} s)")
+                for p in r["problems"]:
+                    log(f"{f.id}:   problem: {p}")
+                for n in r["notes"]:
+                    if "not visible" in n:
+                        log(f"{f.id}:   note: {n}")
+                for n in r.get("not_modeled", []):
+                    log(f"{f.id}:   not checked: {n}")
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    counts = {v: sum(r["verdict"] == v for r in rows) for v in ("pass", "warn", "skip", "fail")}
+    write_json(RUNS / "emulator" / "summary.json", {"at": now_iso(), "counts": counts, "faults": rows})
+    log(f"emulator check: {counts['pass']} pass, {counts['warn']} warn, {counts['skip']} not modeled, {counts['fail']} fail "
+        f"(details in {RUNS / 'emulator'}). This checks the harness only; it says nothing about cctl.")
+    return 1 if counts["fail"] else 0
+
+
 # ── commands ──────────────────────────────────────────────────────────────────
 
 def select(a) -> list[catalog.Fault]:
@@ -544,7 +706,29 @@ def tagged_leftovers(run: str | None = None) -> list[str]:
     arns: list[str] = []
     for page in tag.get_paginator("get_resources").paginate(TagFilters=filt):
         arns += [m["ResourceARN"] for m in page["ResourceTagMappingList"]]
-    return arns
+    return [x for x in arns if not _ecs_inactive(x)]
+
+
+def _ecs_inactive(arn: str) -> bool:
+    """ECS keeps deleted clusters and services, and deregistered task definitions, as
+    INACTIVE, and the tagging API still lists them. They cost nothing and aren't leftovers."""
+    if not arn.startswith("arn:aws:ecs:"):
+        return False
+    import boto3  # noqa: PLC0415
+    ecs = boto3.client("ecs", region_name=REGION)
+    kind, _, rest = arn.split(":", 5)[5].partition("/")
+    try:
+        if kind == "cluster":
+            got = ecs.describe_clusters(clusters=[arn])["clusters"]
+        elif kind == "service":
+            got = ecs.describe_services(cluster=rest.split("/")[0], services=[arn])["services"]
+        elif kind == "task-definition":
+            got = [ecs.describe_task_definition(taskDefinition=arn)["taskDefinition"]]
+        else:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(got) and all(g.get("status") in ("INACTIVE", "DELETE_IN_PROGRESS") for g in got)
 
 
 def cmd_teardown(a) -> None:
@@ -582,7 +766,7 @@ def cmd_status(a) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["list", "validate", "preflight", "record", "replay", "score", "teardown", "status"])
+    ap.add_argument("command", choices=["list", "validate", "emulate", "preflight", "record", "replay", "score", "teardown", "status"])
     ap.add_argument("ids", nargs="*", help="fault ids (default: all in the selection)")
     ap.add_argument("--app", action="append", choices=["orders", "worker", "pipeline"])
     ap.add_argument("--split", choices=["tune", "holdout"])
@@ -598,9 +782,12 @@ def main() -> int:
     ap.add_argument("--baseline", type=int, default=240, help="record: seconds of healthy traffic before the fault")
     ap.add_argument("--warmup-max", type=int, default=480, help="record: max seconds to wait for the symptom")
     ap.add_argument("--cctl-timeout", type=int, default=1200)
+    ap.add_argument("--port", type=int, help="emulate: emulator port (default: a free one)")
     a = ap.parse_args()
     if a.command == "validate":
         return cmd_validate(a)
+    if a.command == "emulate":
+        return cmd_emulate(a)
     {"list": cmd_list, "preflight": cmd_preflight, "record": cmd_record, "replay": cmd_replay,
      "score": cmd_score, "teardown": cmd_teardown, "status": cmd_status}[a.command](a)
     return 0
