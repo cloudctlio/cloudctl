@@ -317,7 +317,7 @@
     "queue_visible_min": 30
    },
    "ground_truth": {
-    "root_cause": "The ECS service's desired count was set to 0 outside Terraform (UpdateService), so no tasks run and nothing consumes the queue. Terraform still says worker_count = 2; the fix is terraform plan/apply.",
+    "root_cause": "The ECS service's desired count was set to 0 outside Terraform (UpdateService), so no tasks run and nothing consumes the queue. Terraform still says worker_count = 4; the fix is terraform plan/apply.",
     "blamed_resource": "aws_ecs_service.worker (desired_count drifted, IaC correct)",
     "expect_no_iac_change": true,
     "faults": [

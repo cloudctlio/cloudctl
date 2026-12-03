@@ -486,6 +486,8 @@ class TestInvalidBaseline:
             def stop(self): pass
             def mark(self): calls.append("mark")
             def healthy(self): return False, {"running_tasks": 0}
+            def wait_ready(self): return True, {"running_tasks": 2, "waited_s": 0}
+            def diagnose(self): return {"queue": {"visible": 40}}
             def summary(self): return {}
             def act(self, *a): calls.append("act")
 
@@ -504,3 +506,81 @@ class TestInvalidBaseline:
         assert (d / "invalid.json").exists() and not (d / "done.json").exists()
         assert "inject" not in calls and "cctl" not in calls and "destroy" in calls
         assert evalset.baseline_invalid("w02") == "baseline_unhealthy"
+        import json as _json
+        inv = _json.loads((d / "invalid.json").read_text())
+        assert inv["baseline"]["diagnosis"] == {"queue": {"visible": 40}}  # why, kept for the next try
+        meta = _json.loads((d / "live.meta.json").read_text())
+        assert meta["ready"]["ok"] is True
+
+
+class TestWorkerDiagnosis:
+    """The worker driver explains an unhealthy baseline (moto; skipped without it)."""
+
+    def test_capacity_from_worker_logs(self, monkeypatch):
+        moto = pytest.importorskip("moto")
+        import boto3
+        import time as _time
+        from drivers.worker import WorkerDriver
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+        with moto.mock_aws():
+            r = "us-east-1"
+            sqs, ecs, logs = (boto3.client(x, region_name=r) for x in ("sqs", "ecs", "logs"))
+            q = sqs.create_queue(QueueName="t-jobs")["QueueUrl"]
+            dlq = sqs.create_queue(QueueName="t-jobs-dlq")["QueueUrl"]
+            for i in range(5):
+                sqs.send_message(QueueUrl=q, MessageBody=f"j{i} 2")
+            ecs.create_cluster(clusterName="t-cluster")
+            td = ecs.register_task_definition(family="t-worker", containerDefinitions=[
+                {"name": "w", "image": "x", "memory": 512}])["taskDefinition"]["taskDefinitionArn"]
+            ecs.create_service(cluster="t-cluster", serviceName="t-worker", taskDefinition=td, desiredCount=2)
+            logs.create_log_group(logGroupName="/ecs/t-worker")
+            now = int(_time.time() * 1000) - 120_000
+            for st in ("a", "b"):
+                logs.create_log_stream(logGroupName="/ecs/t-worker", logStreamName=st)
+                logs.put_log_events(logGroupName="/ecs/t-worker", logStreamName=st, logEvents=[
+                    {"timestamp": now + k * 10_000, "message": f"processed job {st}{k} size=2 result=2"}
+                    for k in range(6)])
+            out = {"jobs_queue_url": q, "jobs_dlq_url": dlq, "cluster": "t-cluster", "service": "t-worker",
+                   "log_group": "/ecs/t-worker", "results_table": "t-results"}
+            drv = WorkerDriver(out, r, {"jobs_per_min": 12}, "t")
+            d = drv.diagnose()
+            assert d["queue"]["visible"] == 5
+            assert d["service"]["desired"] == 2
+            wl = d["worker_log"]
+            assert wl["processed_last_15_min"] == 12 and wl["median_s_per_job"] == 10.0
+            # 10 s per job per task: 6/min each; with the service's running tasks, capacity vs 12 offered.
+            assert wl["offered_jobs_per_min"] == 12.0
+            assert wl["capacity_jobs_per_min"] is not None
+
+
+class TestFixCheckTerraform:
+    """cctl's fix check must use the harness's Terraform, not whatever is first on PATH."""
+
+    def _run(self, tmp_path, monkeypatch, env, tf_bin=None):
+        import evalset
+        if tf_bin:
+            monkeypatch.setenv("TERRAFORM_BIN", tf_bin)
+        else:
+            monkeypatch.delenv("TERRAFORM_BIN", raising=False)
+        logp = tmp_path / "cctl.log"
+        cmd = [sys.executable, "-c", "import os; print(os.environ.get('CLOUDCTL_TERRAFORM_BIN', 'UNSET'))"]
+        meta = evalset.run_cctl(cmd, env, logp, 60)
+        return logp.read_text().strip(), meta
+
+    def test_harness_terraform_is_passed_to_cctl(self, tmp_path, monkeypatch):
+        seen, meta = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin"}, tf_bin="/opt/tf/terraform1.10.5")
+        assert seen == "/opt/tf/terraform1.10.5"
+        assert meta["fix_check_terraform"] == "/opt/tf/terraform1.10.5"
+
+    def test_an_explicit_choice_is_kept(self, tmp_path, monkeypatch):
+        seen, _ = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin", "CLOUDCTL_TERRAFORM_BIN": "/x/tf"},
+                            tf_bin="/opt/tf/terraform1.10.5")
+        assert seen == "/x/tf"
+
+    def test_no_terraform_anywhere_leaves_it_unset(self, tmp_path, monkeypatch):
+        import shutil as _sh
+        monkeypatch.setattr(_sh, "which", lambda *_a, **_k: None)
+        seen, meta = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin"})
+        assert seen == "UNSET"
+        assert meta["fix_check_terraform"] is None

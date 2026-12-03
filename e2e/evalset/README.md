@@ -125,7 +125,9 @@ python evalset.py teardown               # destroy anything a stopped recording 
 ```
 
 Environment: `AWS_PROFILE`/`AWS_REGION` as usual, `TERRAFORM_BIN` if terraform
-isn't on PATH, `CCTL_BIN` if `cloudctl` isn't on PATH, `CCTL_PYTHON` for the
+isn't on PATH (cctl's IaC fix check is given the same Terraform through
+`CLOUDCTL_TERRAFORM_BIN`, so an older one first on PATH can't fail every fix
+check; each run's meta records it as `fix_check_terraform`), `CCTL_BIN` if `cloudctl` isn't on PATH, `CCTL_PYTHON` for the
 Python that has cctl (found next to `cloudctl` by default), `EVALSET_RUNS` to keep
 results elsewhere, `CLOUDCTL_MODEL_PROVIDER` / `CLOUDCTL_MODEL` to replay with
 another model.
@@ -146,7 +148,7 @@ again: finished faults are skipped. Then `teardown` to make sure nothing is left
 
 ## Cost and time
 
-- **AWS**: cents per fault (Lambda, SQS, DynamoDB on demand, two Fargate tasks for
+- **AWS**: cents per fault (Lambda, SQS, DynamoDB on demand, four small Fargate tasks for
   under an hour, two public IPv4 addresses, CloudWatch Logs). Well under $5 for all 30.
 - **Model, live recording**: one cctl run per fault, about $0.60-1.50 each on
   Sonnet: roughly **$20-45** for all 30.
