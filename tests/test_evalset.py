@@ -552,3 +552,35 @@ class TestWorkerDiagnosis:
             # 10 s per job per task: 6/min each; with the service's running tasks, capacity vs 12 offered.
             assert wl["offered_jobs_per_min"] == 12.0
             assert wl["capacity_jobs_per_min"] is not None
+
+
+class TestFixCheckTerraform:
+    """cctl's fix check must use the harness's Terraform, not whatever is first on PATH."""
+
+    def _run(self, tmp_path, monkeypatch, env, tf_bin=None):
+        import evalset
+        if tf_bin:
+            monkeypatch.setenv("TERRAFORM_BIN", tf_bin)
+        else:
+            monkeypatch.delenv("TERRAFORM_BIN", raising=False)
+        logp = tmp_path / "cctl.log"
+        cmd = [sys.executable, "-c", "import os; print(os.environ.get('CLOUDCTL_TERRAFORM_BIN', 'UNSET'))"]
+        meta = evalset.run_cctl(cmd, env, logp, 60)
+        return logp.read_text().strip(), meta
+
+    def test_harness_terraform_is_passed_to_cctl(self, tmp_path, monkeypatch):
+        seen, meta = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin"}, tf_bin="/opt/tf/terraform1.10.5")
+        assert seen == "/opt/tf/terraform1.10.5"
+        assert meta["fix_check_terraform"] == "/opt/tf/terraform1.10.5"
+
+    def test_an_explicit_choice_is_kept(self, tmp_path, monkeypatch):
+        seen, _ = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin", "CLOUDCTL_TERRAFORM_BIN": "/x/tf"},
+                            tf_bin="/opt/tf/terraform1.10.5")
+        assert seen == "/x/tf"
+
+    def test_no_terraform_anywhere_leaves_it_unset(self, tmp_path, monkeypatch):
+        import shutil as _sh
+        monkeypatch.setattr(_sh, "which", lambda *_a, **_k: None)
+        seen, meta = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin"})
+        assert seen == "UNSET"
+        assert meta["fix_check_terraform"] is None

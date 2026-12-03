@@ -150,7 +150,18 @@ class PauseWatch:
         self._t.join(timeout=self.tick_s * 2)
 
 
+def with_fix_check_terraform(env: dict) -> dict:
+    """cctl's IaC fix check runs `terraform validate`. Point it at the same
+    Terraform the harness deploys with: an older one first on PATH (0.12 on a
+    laptop) can't read these configurations, so every fix check would fail."""
+    if env.get("CLOUDCTL_TERRAFORM_BIN"):
+        return env
+    tf = os.environ.get("TERRAFORM_BIN") or shutil.which("terraform")
+    return {**env, "CLOUDCTL_TERRAFORM_BIN": tf} if tf else env
+
+
 def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
+    env = with_fix_check_terraform(env)
     t0 = time.time()
     with open(logp, "w", encoding="utf-8") as fh, PauseWatch() as pw:
         try:
@@ -160,7 +171,8 @@ def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
         except subprocess.TimeoutExpired:
             code = "timeout"
     return {"wall_seconds": round(time.time() - t0, 1), "host_paused_s": round(pw.paused_s, 1),
-            "exit_code": code, "finished_at": now_iso()}
+            "exit_code": code, "finished_at": now_iso(),
+            "fix_check_terraform": env.get("CLOUDCTL_TERRAFORM_BIN")}
 
 
 # ── per-fault state ───────────────────────────────────────────────────────────
