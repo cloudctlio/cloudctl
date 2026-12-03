@@ -46,6 +46,7 @@ sys.path.insert(0, str(HERE))
 import catalog  # noqa: E402
 import score as scorer  # noqa: E402
 import emulator  # noqa: E402
+import modelswap  # noqa: E402
 from drivers import get_driver  # noqa: E402
 from leakguard import LeakGuard  # noqa: E402
 
@@ -430,9 +431,11 @@ def frozen_aws_env() -> dict:
         return {}
 
 
-def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
+def replay_one(f: catalog.Fault, run: int, a, model: str | None = None) -> dict | None:
+    """One replay. With model, the investigator and critic run on that model
+    instead (model swap); results go to replay-models/<slug>/<run>/."""
     d = fdir(f.id)
-    rd = d / "replay" / str(run)
+    rd = d / "replay" / str(run) if not model else d / "replay-models" / modelswap.slug(model) / str(run)
     if (rd / "result.json").exists() and not a.force:
         return None
     bad = baseline_invalid(f.id)
@@ -448,6 +451,8 @@ def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
     if creds:
         env.pop("AWS_PROFILE", None)
         env.update(creds)
+    if model:
+        env.update(modelswap.model_env(model, getattr(a, "swap_log_model", False)))
     env.update({"AWS_REGION": REGION, "PYTHONIOENCODING": "utf-8",
                 "CLOUDCTL_REPLAY": str((d / "replay.jsonl").resolve()),
                 "CLOUDCTL_TF_SHOW": "0"})
@@ -455,7 +460,7 @@ def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
         env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str((d / "diff-first.json").resolve())
     live_meta = read_json(d / "live.meta.json", {}) or {}
     meta = {"fault": f.id, "app": f.app, "prefix": live_meta.get("prefix"), "run": run, "mode": "replay",
-            "started_at": now_iso()}
+            "started_at": now_iso(), "model": model or env.get("CLOUDCTL_MODEL")}
     if a.no_guard:
         meta.update(run_cctl(cctl_cmd(f.symptom, iac, rd / "result.json"), env, rd / "cctl.log", a.cctl_timeout))
     else:
@@ -720,6 +725,43 @@ def cmd_replay(a) -> None:
     cmd_score(argparse.Namespace(split=a.split, mode="replay", keep_low_fidelity=False))
 
 
+def cmd_models(a) -> None:
+    """Model swap: replay the same recordings with each model in --models."""
+    models = modelswap.parse_models(a.models)
+    fs = [f for f in select(a) if (fdir(f.id) / "done.json").exists()]
+    if not fs:
+        sys.exit("nothing recorded yet for that selection (run `record` first, or copy runs/ from the machine that did)")
+    est = modelswap.estimate(RUNS, [f.id for f in fs], models, a.runs, modelswap.parse_prices(a.price),
+                             modelswap.parse_tokens(a.assume_tokens))
+    print(modelswap.estimate_md(est))
+    if not a.yes:
+        sys.exit("not run: this spends model money. Check the estimate above, then rerun with --yes.")
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    jobs = [(f, i, m) for m in models for i in range(1, a.runs + 1) for f in fs]
+    log(f"model swap: {len(fs)} faults x {a.runs} runs x {len(models)} models")
+    with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+        list(ex.map(lambda j: replay_one(j[0], j[1], a, j[2]), jobs))
+    cmd_compare(a)
+
+
+def cmd_cost(a) -> None:
+    """Estimate a model swap's cost from recorded usage, without running anything."""
+    models = modelswap.parse_models(a.models)
+    ids = [f.id for f in select(a)]
+    est = modelswap.estimate(RUNS, ids, models, a.runs, modelswap.parse_prices(a.price),
+                             modelswap.parse_tokens(a.assume_tokens))
+    print(modelswap.estimate_md(est))
+
+
+def cmd_compare(a) -> None:
+    """Score each swapped model side by side, on the same faults and recordings."""
+    models = modelswap.parse_models(a.models)
+    md, data = modelswap.compare(RUNS, models, getattr(a, "split", None))
+    write_json(RUNS / "model-swap.json", data)
+    (RUNS / "model-swap.md").write_text(md, encoding="utf-8")
+    print(md)
+
+
 def cmd_score(a) -> None:
     rows = scorer.collect(RUNS, getattr(a, "split", None), getattr(a, "mode", None))
     if not rows:
@@ -801,7 +843,8 @@ def cmd_status(a) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["list", "validate", "emulate", "preflight", "record", "replay", "score", "teardown", "status"])
+    ap.add_argument("command", choices=["list", "validate", "emulate", "preflight", "record", "replay", "score", "teardown", "status",
+                                        "cost", "models", "compare"])
     ap.add_argument("ids", nargs="*", help="fault ids (default: all in the selection)")
     ap.add_argument("--app", action="append", choices=["orders", "worker", "pipeline"])
     ap.add_argument("--split", choices=["tune", "holdout"])
@@ -821,13 +864,21 @@ def main() -> int:
     ap.add_argument("--warmup-max", type=int, default=480, help="record: max seconds to wait for the symptom")
     ap.add_argument("--cctl-timeout", type=int, default=1200)
     ap.add_argument("--port", type=int, help="emulate: emulator port (default: a free one)")
+    ap.add_argument("--models", default="", help="cost/models/compare: comma-separated model ids to swap in")
+    ap.add_argument("--price", action="append", default=[],
+                    help="cost/models: MODEL=IN,OUT[,CACHE_READ,CACHE_WRITE] USD per million tokens (cctl ships no price list)")
+    ap.add_argument("--assume-tokens", default="",
+                    help="cost/models: IN,OUT tokens per fault run when no recorded usage exists, e.g. 250000,15000")
+    ap.add_argument("--swap-log-model", action="store_true", help="models: also swap the log-summary model")
+    ap.add_argument("--yes", action="store_true", help="models: actually run (it spends model money)")
     a = ap.parse_args()
     if a.command == "validate":
         return cmd_validate(a)
     if a.command == "emulate":
         return cmd_emulate(a)
     {"list": cmd_list, "preflight": cmd_preflight, "record": cmd_record, "replay": cmd_replay,
-     "score": cmd_score, "teardown": cmd_teardown, "status": cmd_status}[a.command](a)
+     "score": cmd_score, "teardown": cmd_teardown, "status": cmd_status,
+     "cost": cmd_cost, "models": cmd_models, "compare": cmd_compare}[a.command](a)
     return 0
 
 
