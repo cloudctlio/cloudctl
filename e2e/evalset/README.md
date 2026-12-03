@@ -1,0 +1,139 @@
+# cctl evaluation set
+
+A fixed set of 30 faults on three small AWS apps, recorded once against real AWS
+and replayed offline as many times as needed. It measures how often cctl finds the
+right root cause **and** the right IaC fix, with a range instead of a single
+number, and says *why* runs miss so fixes can target a kind of failure rather than
+one scenario.
+
+## What's here
+
+| App | Shape | Split | Faults |
+|---|---|---|---|
+| `orders` | API Gateway → Lambda → DynamoDB + SQS → Lambda → S3 + EventBridge → Lambda | tune | o00-o10 |
+| `worker` | SQS → ECS Fargate service (own VPC, public subnets) → DynamoDB, config in SSM | tune | w00-w08 |
+| `pipeline` | S3 → EventBridge → Step Functions (Lambda, Lambda, DynamoDB, SNS) | **held out** | p00-p09 |
+
+Kinds of failure covered: IAM, config/env, network, drift (out-of-band changes),
+timeouts, limits/concurrency, throttling, two faults at once, red herrings
+(a harmless change shipped with the fault), stale incidents (an earlier, fixed
+incident still in the logs), delayed telemetry (cctl runs minutes after the
+change), silent failures (nothing logs an error), and a healthy control per app.
+`python evalset.py list` shows every fault.
+
+**Held-out rule:** don't look at `pipeline` results while changing cctl. Tune on
+`orders` and `worker`; check `pipeline` only to see whether a change generalizes.
+If tune accuracy goes up and held-out doesn't, the change was fitted to the
+scenarios. The held-out app has no network fault (it has no VPC).
+
+## How a fault is recorded (live, on a machine with AWS access)
+
+For each fault, `record`:
+
+1. deploys a **fresh stack** for that fault only (names `cctl-ev-<fault>-<random>`,
+   tags `project=cctl-evalset`, `eval_run=<prefix>`), in a working copy of the app
+   under `runs/<fault>/iac` (the repo's files are never edited);
+2. runs healthy traffic for 4 minutes and checks the app is healthy;
+3. injects the fault: a "bad commit" (Terraform edits + apply) and/or an
+   out-of-band change made with the AWS API, as written in `catalog/<app>.json`;
+4. waits until the symptom shows (queue backlog, 5xx, failed executions...);
+5. runs `cloudctl debug --agent --iac-root runs/<fault>/iac` with
+   `CLOUDCTL_RECORD` (every read cctl makes) and `CLOUDCTL_DIFF_FIRST_RECORD`;
+6. runs a **coverage sweep** (`sweep.py`): cctl's own read tools on every resource
+   in the state, so replays can answer reads the live run didn't make (no model cost);
+7. saves the injected Terraform + state (`snapshot/`), then **destroys the stack**.
+
+Because each fault has its own stack, one fault's errors can't leak into the next
+one's logs or metrics (the cause of the s3/s4 "blames the previous scenario"
+results on Dec 2). o08 and p09 leave an earlier incident in the logs on purpose.
+
+Recording is resumable: a fault with `runs/<id>/done.json` is skipped.
+
+## How it's replayed (anywhere with a model key)
+
+`replay --runs N` reruns cctl N times per recorded fault with `CLOUDCTL_REPLAY`
+pointing at the recording. No deploy, no AWS reads: a local proxy (`leakguard.py`)
+lets only model and sign-in endpoints through and refuses and counts anything else,
+so a replay can't quietly read the live account. Each result records its replay
+fidelity (share of reads served from the recording); runs under 80% are flagged
+`low_fidelity` and left out of accuracy.
+
+Replays still call the model, so they measure cctl's run-to-run variation, which
+is the point of repeating them.
+
+## Scoring
+
+`score` gives, per split, per app and per kind of failure:
+
+- full pass rate (root cause, resource named, IaC resource, IaC fix, drift-safe
+  remediation, red herring avoided, under 10 minutes on live runs);
+- root-cause-right rate;
+- a 95% range (Wilson interval, each fault counted once);
+- the spread across repeats (run 1 of every fault, run 2, ...);
+- flaky faults (pass on some runs, fail on others);
+- failure classes, counted over runs: `wrong_cause`, `fell_for_red_herring`,
+  `blamed_stale_incident`, `missed_fault`, `not_localized`, `wrong_resource`,
+  `wrong_fix`, `widened_permissions`, `iac_change_for_drift`, `direct_aws_change`,
+  `false_alarm`, `overconfident`, `no_answer`, `too_slow`, `low_fidelity`.
+
+With 30 faults the range is wide (about ±15 points at 80%). It's honest about
+that instead of reporting one number.
+
+## Commands
+
+```
+python evalset.py validate               # offline: all edits apply/revert, terraform validate + fmt
+python evalset.py preflight              # AWS identity, Lambda headroom, cctl found
+python evalset.py record --app orders    # live, about 20-30 min per fault
+python evalset.py record o06 w02         # just these
+python evalset.py status
+python evalset.py replay --runs 3        # offline, model cost only
+python evalset.py replay --split tune --runs 3 --jobs 2
+python evalset.py score                  # writes runs/scorecard.md and .json
+python evalset.py teardown               # destroy anything a stopped recording left
+```
+
+Environment: `AWS_PROFILE`/`AWS_REGION` as usual, `TERRAFORM_BIN` if terraform
+isn't on PATH, `CCTL_BIN` if `cloudctl` isn't on PATH, `CCTL_PYTHON` for the
+Python that has cctl (found next to `cloudctl` by default), `EVALSET_RUNS` to keep
+results elsewhere, `CLOUDCTL_MODEL_PROVIDER` / `CLOUDCTL_MODEL` to replay with
+another model.
+
+### On the Windows laptop (Git Bash)
+
+```
+cd ~/cloudctl-e2e && git fetch origin && git checkout test/evalset
+source .venv/Scripts/activate && pip install -e .
+export PYTHONUTF8=1 AWS_PROFILE=AdministratorAccess-866018956458 AWS_REGION=us-east-1
+export TERRAFORM_BIN=/c/Users/haris/bin/terraform1.exe
+cd e2e/evalset && python evalset.py validate && python evalset.py preflight
+python evalset.py record --app orders 2>&1 | tee -a record-orders.log
+```
+
+Run `record` in its own Git Bash window (it runs for hours). If it stops, run it
+again: finished faults are skipped. Then `teardown` to make sure nothing is left.
+
+## Cost and time
+
+- **AWS**: cents per fault (Lambda, SQS, DynamoDB on demand, two Fargate tasks for
+  under an hour, two public IPv4 addresses, CloudWatch Logs). Well under $5 for all 30.
+- **Model, live recording**: one cctl run per fault, about $0.60-1.50 each on
+  Sonnet: roughly **$20-45** for all 30.
+- **Model, replays**: about the same per run: 3 runs of all 30 is roughly
+  **$55-135**. A cheaper model or provider cuts this.
+- **Time**: deploy 2-4 min, baseline 4, symptom 1-8, cctl 5-10, sweep 1-3,
+  destroy 2-5: about 20-30 min per fault, so **10-15 hours** for all 30 (o08 and
+  p09 add 11 minutes each). One app at a time works.
+
+## Limits
+
+- `o02` needs 11 unreserved Lambda concurrency; on an account with the default
+  10 it is skipped (asking AWS for a higher quota brings it back).
+- Fuzzy replay matches can serve a near-but-not-identical read; fidelity shows
+  how much of a run that was. Exact and "near" matches (same read, different time
+  window) are counted as faithful; matches on the resource name alone are counted
+  too, fallbacks are not.
+- The ground truth is regexes over cctl's text. Each fault's written root cause
+  and reverse edit are checked against them in `tests/test_evalset.py`, but a
+  right answer worded very differently can still score as a miss: read the
+  failing runs before trusting a drop.

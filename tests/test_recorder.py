@@ -165,3 +165,26 @@ class TestModelPlane:
         assert model_recs[0]["input"]["hash"] == rec._request_hash(REQ_PLAIN)
         stored = json.loads(model_recs[0]["output"])
         assert stored["output"]["message"]["content"][0]["text"] == "verdict A"
+
+
+class TestNearMatch:
+    """A recording that differs only in the time window or page size is the same
+    read of the same resource; it must not fall to a fuzzy match on metric name."""
+
+    def test_near_match_beats_fuzzy_on_metric_name(self, tmp_path, monkeypatch):
+        path = _fixture(tmp_path)
+
+        @rec.recordable("query_metrics")
+        def query_metrics(namespace, metric_name, dimensions, profile, region, minutes=30):
+            return json.dumps({"series": f"{dimensions['FunctionName']}-{minutes}"})
+
+        monkeypatch.setenv("CLOUDCTL_RECORD", path)
+        query_metrics("AWS/Lambda", "Errors", {"FunctionName": "a"}, None, "r", minutes=30)
+        query_metrics("AWS/Lambda", "Errors", {"FunctionName": "b"}, None, "r", minutes=30)
+        monkeypatch.delenv("CLOUDCTL_RECORD")
+        monkeypatch.setenv("CLOUDCTL_REPLAY", path)
+        rec.reset_replay_state()
+        out = json.loads(query_metrics("AWS/Lambda", "Errors", {"FunctionName": "b"}, None, "r", minutes=60))
+        assert out["series"] == "b-30"
+        f = rec.replay_fidelity()
+        assert f["near"] == 1 and f["fuzzy"] == 0 and f["fidelity"] == 1.0

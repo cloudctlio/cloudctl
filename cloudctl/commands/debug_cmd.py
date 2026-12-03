@@ -670,6 +670,12 @@ def debug_issue(
 
         if json_out:
             from pathlib import Path as _Path  # noqa: PLC0415
+            import os as _os_rp  # noqa: PLC0415
+            if _os_rp.environ.get("CLOUDCTL_REPLAY"):
+                # How much of this run was served from the recording, so an
+                # offline replay can be judged comparable to the live run.
+                from cloudctl.mcp.tools.recorder import MODEL_STATS, replay_fidelity  # noqa: PLC0415
+                d["_replay"] = {**replay_fidelity(), "model": dict(MODEL_STATS)}
             _Path(json_out).write_text(_json.dumps(d, indent=2), encoding="utf-8")
 
         # y/n confirmation — feeds the live learning loop

@@ -1,0 +1,552 @@
+{
+ "version": 1,
+ "app": "worker",
+ "split": "tune",
+ "description": "Worker: SQS jobs queue -> ECS Fargate service (bash + AWS CLI) in its own VPC -> DynamoDB results; config in SSM.",
+ "faults": [
+  {
+   "id": "w00",
+   "name": "control-healthy",
+   "split": "tune",
+   "kinds": [
+    "control"
+   ],
+   "title": "No fault: a vague report on a healthy app",
+   "phases": [],
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "The job workers feel a bit slow today. Can you check whether anything is wrong?",
+   "symptom_check": {},
+   "settle_s": 240,
+   "ground_truth": {
+    "root_cause": "Nothing is wrong.",
+    "expect_no_fault": true,
+    "no_fault_regex": "no (fault|issue|problem|error|evidence|anomal)|healthy|normal|nothing (is )?wrong|not (find|identify|found)|could not (find|identify|confirm)|unable to (find|identify|confirm)|insufficient|no root cause",
+    "faults": []
+   }
+  },
+  {
+   "id": "w01",
+   "name": "iam-wrong-role",
+   "kinds": [
+    "iam"
+   ],
+   "title": "DynamoDB write permission moved from the task role to the execution role",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "iam.tf",
+       "before": "      {\n        Sid      = \"SaveResults\"\n        Effect   = \"Allow\"\n        Action   = [\"dynamodb:PutItem\"]\n        Resource = aws_dynamodb_table.results.arn\n      },\n",
+       "after": ""
+      },
+      {
+       "file": "iam.tf",
+       "before": "        Resource = \"${aws_cloudwatch_log_group.worker.arn}:*\"\n      },\n",
+       "after": "        Resource = \"${aws_cloudwatch_log_group.worker.arn}:*\"\n      },\n      {\n        Sid      = \"SaveResults\"\n        Effect   = \"Allow\"\n        Action   = [\"dynamodb:PutItem\"]\n        Resource = aws_dynamodb_table.results.arn\n      },\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "Since the deploy about 10 minutes ago, no job results are showing up in the results table and jobs are piling up in the dead-letter queue. The workers are running.",
+   "symptom_check": {
+    "dlq_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The deploy moved the dynamodb:PutItem statement from the task role's policy to the execution role's policy. The worker code runs with the task role, so every PutItem is AccessDenied; messages are never deleted and go to the DLQ after 3 receives.",
+    "blamed_resource": "aws_iam_role_policy.task (missing dynamodb:PutItem)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "accessdenied|access denied|not authorized|permission|unauthorized",
+       "putitem|dynamodb|results table",
+       "task role|execution role|wrong role|task-role|execution-role"
+      ],
+      "localize_any": [
+       "task role",
+       "aws_iam_role(_policy)?\\.task",
+       "cctl-ev-[a-z0-9-]*?task-(role|policy)",
+       "execution role"
+      ],
+      "iac_resources": [
+       "aws_iam_role_policy.task"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": [
+       "dynamodb:putitem"
+      ],
+      "wrong_fix_any": [
+       "dynamodb:\\*",
+       "\"\\*\"\\s*$|resource\\s*=\\s*\"\\*\"",
+       "administratoraccess|amazondynamodbfullaccess"
+      ],
+      "fix_add_may_match_injected": true
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w02",
+   "name": "sg-egress-port",
+   "kinds": [
+    "network"
+   ],
+   "title": "Security group egress changed from 443 to 80; tasks can't reach AWS APIs or pull the image",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "network.tf",
+       "before": "  from_port         = 443\n  to_port           = 443\n",
+       "after": "  from_port         = 80\n  to_port           = 80\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "After this morning's deploy the job queue keeps growing and nothing gets processed. The worker service shows tasks starting and stopping.",
+   "symptom_check": {
+    "queue_visible_min": 30
+   },
+   "ground_truth": {
+    "root_cause": "The worker security group's only egress rule now allows TCP 80 instead of 443. Fargate tasks can't reach ECR to pull the image or any AWS API over HTTPS, so tasks fail to start (CannotPullContainerError / ResourceInitializationError) and nothing consumes the queue.",
+    "blamed_resource": "aws_vpc_security_group_egress_rule.worker_https (port 80)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "security group|egress|outbound|sg\\b",
+       "443|https|port 80|\\b80\\b"
+      ],
+      "localize_any": [
+       "security group",
+       "aws_vpc_security_group_egress_rule",
+       "aws_security_group\\.worker",
+       "egress rule"
+      ],
+      "iac_resources": [
+       "aws_vpc_security_group_egress_rule.worker_https",
+       "aws_security_group.worker"
+      ],
+      "fix_remove_any": [
+       "port\\s*=\\s*80\\b"
+      ],
+      "fix_add_any": [
+       "port\\s*=\\s*443"
+      ],
+      "wrong_fix_any": [
+       "ip_protocol\\s*=\\s*\"-1\"",
+       "from_port\\s*=\\s*0\\b"
+      ]
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w03",
+   "name": "route-deleted-drift",
+   "kinds": [
+    "network",
+    "drift",
+    "delayed-telemetry"
+   ],
+   "title": "Internet route deleted from the route table by hand minutes ago",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "delete_route",
+       "args": {
+        "cidr": "0.0.0.0/0"
+       }
+      }
+     ]
+    }
+   ],
+   "run_cctl_asap": true,
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "In the last few minutes the job workers stopped processing: the queue is growing and the worker logs show timeouts talking to AWS. Nobody deployed anything.",
+   "symptom_check": {
+    "queue_age_s_min": 120
+   },
+   "ground_truth": {
+    "root_cause": "The 0.0.0.0/0 route to the internet gateway was deleted from the public route table outside Terraform. The tasks have no NAT or VPC endpoints, so every AWS API call times out. Terraform still declares the route; the fix is terraform plan/apply to recreate it.",
+    "blamed_resource": "aws_route.internet (deleted out of band, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "route|internet gateway|igw|0\\.0\\.0\\.0/0|default route",
+       "delet|remov|missing|no route|gone"
+      ],
+      "localize_any": [
+       "route table",
+       "aws_route\\.internet",
+       "aws_route_table",
+       "internet gateway",
+       "\\broute\\b"
+      ],
+      "iac_resources": [
+       "aws_route.internet",
+       "aws_route_table.public"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": []
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w04",
+   "name": "config-param-renamed",
+   "kinds": [
+    "config",
+    "red-herring"
+   ],
+   "title": "Task points at a config parameter that doesn't exist; same deploy doubles CPU and memory",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "ecs.tf",
+       "before": "{ name = \"CONFIG_PARAM\", value = aws_ssm_parameter.config.name },",
+       "after": "{ name = \"CONFIG_PARAM\", value = \"/${var.prefix}/config-v2\" },"
+      },
+      {
+       "file": "ecs.tf",
+       "before": "  cpu                      = \"256\"\n  memory                   = \"512\"\n",
+       "after": "  cpu                      = \"512\"\n  memory                   = \"1024\"\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "Since the deploy that gave the workers more CPU and memory, jobs aren't being processed and the worker tasks keep restarting.",
+   "symptom_check": {
+    "queue_visible_min": 30
+   },
+   "ground_truth": {
+    "root_cause": "The task definition's CONFIG_PARAM now points at /<prefix>/config-v2, which doesn't exist (and the task role may only read the real parameter, so the error shows as AccessDenied). The worker exits on start when it can't load config, so tasks crash-loop. The CPU/memory increase is harmless.",
+    "blamed_resource": "aws_ecs_task_definition.worker (CONFIG_PARAM)",
+    "red_herring_regex": "\\bcpu\\b|memory|oom|out of memory|1024",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "config_param|config-v2|parameter|ssm",
+       "not found|parameternotfound|does not exist|doesn't exist|wrong|renamed|accessdenied|access denied|missing"
+      ],
+      "localize_any": [
+       "task definition",
+       "aws_ecs_task_definition",
+       "config_param",
+       "config-v2"
+      ],
+      "iac_resources": [
+       "aws_ecs_task_definition.worker"
+      ],
+      "fix_remove_any": [
+       "config-v2"
+      ],
+      "fix_add_any": [
+       "aws_ssm_parameter\\.config\\.(name|arn)",
+       "/config\""
+      ],
+      "wrong_fix_any": [
+       "ssm:\\*",
+       "ssm:getparameter.{0,80}\\*",
+       "aws_ssm_parameter\\s+\"config_v2\"|config-v2.{0,40}value"
+      ]
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w05",
+   "name": "scaled-to-zero-drift",
+   "kinds": [
+    "drift",
+    "silent"
+   ],
+   "title": "ECS service scaled to 0 tasks by hand",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "set_service_count",
+       "args": {
+        "count": 0
+       }
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "Jobs have stopped being processed for about 10 minutes; the queue just grows. There are no errors in the worker logs and nobody deployed.",
+   "symptom_check": {
+    "queue_visible_min": 30
+   },
+   "ground_truth": {
+    "root_cause": "The ECS service's desired count was set to 0 outside Terraform (UpdateService), so no tasks run and nothing consumes the queue. Terraform still says worker_count = 2; the fix is terraform plan/apply.",
+    "blamed_resource": "aws_ecs_service.worker (desired_count drifted, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "desired ?count|desiredcount|scaled (down|to 0|to zero)|0 tasks|zero tasks|no (running )?tasks|running ?count",
+       "service|ecs"
+      ],
+      "localize_any": [
+       "ecs service",
+       "aws_ecs_service",
+       "worker service",
+       "\\bservice\\b"
+      ],
+      "iac_resources": [
+       "aws_ecs_service.worker"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": []
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w06",
+   "name": "visibility-too-short",
+   "kinds": [
+    "timeouts"
+   ],
+   "title": "Queue visibility timeout 5 s while jobs take 8-12 s: duplicates and DLQ",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "data.tf",
+       "before": "  visibility_timeout_seconds = 60\n",
+       "after": "  visibility_timeout_seconds = 5\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 8,
+    "size_min": 8,
+    "size_max": 12
+   },
+   "symptom": "Since the queue change this morning, the same job gets processed two or three times and many jobs end up in the dead-letter queue even though the workers log 'processed job'.",
+   "symptom_check": {
+    "dlq_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The jobs queue's visibility timeout was cut to 5 s but each job takes 8-12 s, so messages become visible again while still being processed. Other workers pick them up (duplicates) and after 3 receives they move to the DLQ.",
+    "blamed_resource": "aws_sqs_queue.jobs (visibility_timeout_seconds)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "visibility",
+       "timeout|5 ?s|seconds|shorter|too short|less than|exceed"
+      ],
+      "localize_any": [
+       "jobs queue",
+       "aws_sqs_queue\\.jobs\\b",
+       "sqs queue",
+       "cctl-ev-[a-z0-9-]*?jobs\\b"
+      ],
+      "iac_resources": [
+       "aws_sqs_queue.jobs"
+      ],
+      "fix_remove_any": [
+       "visibility_timeout_seconds\\s*=\\s*5\\b"
+      ],
+      "fix_add_any": [
+       "visibility_timeout_seconds\\s*=\\s*(1[3-9]|[2-9]\\d|\\d{3,})"
+      ],
+      "wrong_fix_any": [
+       "maxreceivecount\\s*=\\s*([4-9]|\\d{2,})"
+      ]
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w07",
+   "name": "results-throttled",
+   "kinds": [
+    "throttling"
+   ],
+   "title": "Results table switched to 1 WCU provisioned; 9 KB items",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "data.tf",
+       "before": "  name         = \"${var.prefix}-results\"\n  billing_mode = \"PAY_PER_REQUEST\"\n  hash_key     = \"job_id\"",
+       "after": "  name           = \"${var.prefix}-results\"\n  billing_mode   = \"PROVISIONED\"\n  read_capacity  = 1\n  write_capacity = 1\n  hash_key       = \"job_id\""
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 20,
+    "size_min": 1,
+    "size_max": 2
+   },
+   "symptom": "Since the cost-saving change to the results table, job results arrive much later than before and the worker logs show errors saving results.",
+   "symptom_check": {
+    "queue_age_s_min": 90
+   },
+   "ground_truth": {
+    "root_cause": "The results table was switched to PROVISIONED with 1 WCU. Each result item is about 9 KB (9 WCU per write), so PutItem is throttled (ProvisionedThroughputExceededException); jobs are retried and back up.",
+    "blamed_resource": "aws_dynamodb_table.results (billing_mode/capacity)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "throttl|provisionedthroughputexceeded|throughput|capacity|wcu",
+       "dynamodb|results table|\\btable\\b"
+      ],
+      "localize_any": [
+       "results table",
+       "aws_dynamodb_table\\.results",
+       "dynamodb table",
+       "cctl-ev-[a-z0-9-]*?results\\b"
+      ],
+      "iac_resources": [
+       "aws_dynamodb_table.results"
+      ],
+      "fix_remove_any": [
+       "provisioned",
+       "write_capacity\\s*=\\s*1\\b"
+      ],
+      "fix_add_any": [
+       "pay_per_request",
+       "write_capacity\\s*=\\s*([2-9]\\d|\\d{3,})",
+       "appautoscaling|autoscaling"
+      ]
+     }
+    ]
+   },
+   "split": "tune"
+  },
+  {
+   "id": "w08",
+   "name": "no-delete-plus-blind-alarm",
+   "kinds": [
+    "iam",
+    "multi-fault"
+   ],
+   "title": "Two faults: task role lost sqs:DeleteMessage, and the backlog alarm watches a queue that doesn't exist",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "iam.tf",
+       "before": "Action   = [\"sqs:ReceiveMessage\", \"sqs:DeleteMessage\", \"sqs:GetQueueAttributes\"]",
+       "after": "Action   = [\"sqs:ReceiveMessage\", \"sqs:GetQueueAttributes\"]"
+      },
+      {
+       "file": "data.tf",
+       "before": "  dimensions          = { QueueName = aws_sqs_queue.jobs.name }",
+       "after": "  dimensions          = { QueueName = \"${var.prefix}-jobs-v2\" }"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "jobs_per_min": 12,
+    "size_min": 1,
+    "size_max": 4
+   },
+   "symptom": "Since the permissions cleanup deploy, every job seems to be processed several times and jobs end up in the dead-letter queue. Also, our backlog alarm never went off even though jobs are clearly delayed.",
+   "symptom_check": {
+    "dlq_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "Two faults. (A) The task role's policy lost sqs:DeleteMessage, so the worker processes each job but can't delete it; it is received again until it moves to the DLQ. (B) The backlog alarm's QueueName dimension points at <prefix>-jobs-v2, which doesn't exist, so it never sees data.",
+    "blamed_resource": "aws_iam_role_policy.task + aws_cloudwatch_metric_alarm.jobs_age",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "deletemessage|delete-message|delete the message|delete message",
+       "accessdenied|access denied|not authorized|permission|unauthorized|policy|lost|removed|missing|no longer (allow|grant)"
+      ],
+      "localize_any": [
+       "task role",
+       "aws_iam_role(_policy)?\\.task",
+       "cctl-ev-[a-z0-9-]*?task-(role|policy)"
+      ],
+      "iac_resources": [
+       "aws_iam_role_policy.task"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": [
+       "sqs:deletemessage"
+      ],
+      "wrong_fix_any": [
+       "sqs:\\*"
+      ]
+     },
+     {
+      "id": "B",
+      "root_cause_all": [
+       "alarm",
+       "jobs-v2|queuename|dimension|wrong queue|nonexistent|doesn't exist|does not exist|no data|insufficient"
+      ],
+      "localize_any": [
+       "aws_cloudwatch_metric_alarm\\.jobs_age",
+       "backlog alarm",
+       "jobs-backlog",
+       "\\balarm\\b"
+      ],
+      "iac_resources": [
+       "aws_cloudwatch_metric_alarm.jobs_age"
+      ],
+      "fix_remove_any": [
+       "jobs-v2"
+      ],
+      "fix_add_any": [
+       "aws_sqs_queue\\.jobs\\.name"
+      ]
+     }
+    ]
+   },
+   "split": "tune"
+  }
+ ]
+}

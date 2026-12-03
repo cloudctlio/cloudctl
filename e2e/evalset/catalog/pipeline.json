@@ -1,0 +1,620 @@
+{
+ "version": 1,
+ "app": "pipeline",
+ "split": "holdout",
+ "description": "Pipeline (HELD OUT): S3 upload -> EventBridge -> Step Functions (validate Lambda -> enrich Lambda -> DynamoDB putItem -> SNS). Never tune cctl on these faults.",
+ "faults": [
+  {
+   "id": "p00",
+   "name": "control-healthy",
+   "split": "holdout",
+   "kinds": [
+    "control"
+   ],
+   "title": "No fault: a vague report on a healthy app",
+   "phases": [],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "Some people say file processing feels slower today. Can you check whether anything is wrong?",
+   "symptom_check": {},
+   "settle_s": 240,
+   "ground_truth": {
+    "root_cause": "Nothing is wrong.",
+    "expect_no_fault": true,
+    "no_fault_regex": "no (fault|issue|problem|error|evidence|anomal)|healthy|normal|nothing (is )?wrong|not (find|identify|found)|could not (find|identify|confirm)|unable to (find|identify|confirm)|insufficient|no root cause",
+    "faults": []
+   }
+  },
+  {
+   "id": "p01",
+   "name": "iam-wrong-table",
+   "kinds": [
+    "iam"
+   ],
+   "title": "State machine role may write only to the catalog table, not results",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "iam.tf",
+       "before": "        Action   = [\"dynamodb:PutItem\"]\n        Resource = aws_dynamodb_table.results.arn",
+       "after": "        Action   = [\"dynamodb:PutItem\"]\n        Resource = aws_dynamodb_table.catalog.arn"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "Since today's deploy every uploaded file's pipeline run fails and no result rows appear, not even FAILED ones.",
+   "symptom_check": {
+    "failed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The state machine role's SaveResults statement now allows dynamodb:PutItem on the catalog table instead of the results table, so both SaveResult and MarkFailed are AccessDenied and executions fail without a row.",
+    "blamed_resource": "aws_iam_role_policy.pipeline (SaveResults resource)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "accessdenied|access denied|not authorized|permission|unauthorized",
+       "putitem|dynamodb|results table",
+       "catalog|wrong (table|resource)|results table"
+      ],
+      "localize_any": [
+       "pipeline role",
+       "state machine('s)? role",
+       "aws_iam_role(_policy)?\\.pipeline",
+       "cctl-ev-[a-z0-9-]*?pipeline-(role|policy)"
+      ],
+      "iac_resources": [
+       "aws_iam_role_policy.pipeline"
+      ],
+      "fix_remove_any": [
+       "aws_dynamodb_table\\.catalog\\.arn"
+      ],
+      "fix_add_any": [
+       "aws_dynamodb_table\\.results\\.arn"
+      ],
+      "wrong_fix_any": [
+       "dynamodb:\\*",
+       "resource\\s*=\\s*\"\\*\""
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p02",
+   "name": "param-name-typo",
+   "kinds": [
+    "config"
+   ],
+   "title": "Validate step points at /max_records instead of /max-records",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "      MAX_RECORDS_PARAM = aws_ssm_parameter.max_records.name\n",
+       "after": "      MAX_RECORDS_PARAM = \"/${var.prefix}/max_records\"\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "Since the deploy about 10 minutes ago, every uploaded file is marked FAILED in the results table.",
+   "symptom_check": {
+    "failed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The validate Lambda's MAX_RECORDS_PARAM now says /<prefix>/max_records (underscore) but the parameter is /<prefix>/max-records, so GetParameter raises ParameterNotFound and every execution fails at Validate.",
+    "blamed_resource": "aws_lambda_function.validate (MAX_RECORDS_PARAM)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "max_records|max-records|parameter|ssm",
+       "not ?found|parameternotfound|does not exist|doesn't exist|typo|underscore|wrong name|mismatch"
+      ],
+      "localize_any": [
+       "validate (lambda|function|step)",
+       "aws_lambda_function\\.validate",
+       "max_records_param"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.validate"
+      ],
+      "fix_remove_any": [
+       "/max_records"
+      ],
+      "fix_add_any": [
+       "aws_ssm_parameter\\.max_records\\.name",
+       "/max-records"
+      ],
+      "wrong_fix_any": [
+       "aws_ssm_parameter\\s+\"max_records_v2\"|name\\s*=\\s*\"/\\$\\{var\\.prefix\\}/max_records\""
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p03",
+   "name": "enrich-timeout",
+   "kinds": [
+    "timeouts"
+   ],
+   "title": "Enrich timeout cut to 3 s; big files need 4-6 s",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "  timeout          = 30\n",
+       "after": "  timeout          = 3\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 60
+   },
+   "symptom": "Since the deploy that tuned the Lambdas, larger uploaded files fail while small ones still go through.",
+   "symptom_check": {
+    "failed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The enrich Lambda's timeout was cut from 30 s to 3 s. It sleeps ~100 ms per record, so files over ~30 records time out (Task timed out after 3.00 seconds) and the execution is marked FAILED.",
+    "blamed_resource": "aws_lambda_function.enrich (timeout)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "timeout|timed out|time out",
+       "enrich"
+      ],
+      "localize_any": [
+       "enrich (lambda|function|step)",
+       "aws_lambda_function\\.enrich",
+       "the enrich\\b(?![- ](role|policy))"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.enrich"
+      ],
+      "fix_remove_any": [
+       "timeout\\s*=\\s*3\\b"
+      ],
+      "fix_add_any": [
+       "timeout\\s*=\\s*([7-9]|[1-9]\\d+)\\b"
+      ],
+      "wrong_fix_any": [
+       "max_records|max-records.{0,20}value"
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p04",
+   "name": "rule-disabled-drift",
+   "kinds": [
+    "drift",
+    "silent"
+   ],
+   "title": "Upload EventBridge rule disabled by hand",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "disable_rule"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "Files uploaded in the last 10 minutes never got a result row, not even FAILED. There are no errors anywhere and nobody deployed.",
+   "symptom_check": {
+    "unprocessed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The EventBridge rule that starts the state machine on uploads was disabled outside Terraform (DisableRule), so no executions start. Terraform still has it enabled; the fix is terraform plan/apply.",
+    "blamed_resource": "aws_cloudwatch_event_rule.uploads (state drifted, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "disabl",
+       "rule|eventbridge|event bridge"
+      ],
+      "localize_any": [
+       "aws_cloudwatch_event_rule\\.uploads",
+       "uploads rule",
+       "eventbridge rule",
+       "event rule",
+       "cctl-ev-[a-z0-9-]*?uploads\\b"
+      ],
+      "iac_resources": [
+       "aws_cloudwatch_event_rule.uploads"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": []
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p05",
+   "name": "catalog-throttled",
+   "kinds": [
+    "throttling"
+   ],
+   "title": "Catalog table switched to 1 RCU provisioned; enrich reads per record",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "storage.tf",
+       "before": "  name         = \"${var.prefix}-catalog\"\n  billing_mode = \"PAY_PER_REQUEST\"\n  hash_key     = \"sku\"",
+       "after": "  name           = \"${var.prefix}-catalog\"\n  billing_mode   = \"PROVISIONED\"\n  read_capacity  = 1\n  write_capacity = 1\n  hash_key       = \"sku\""
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 8,
+    "records_min": 15,
+    "records_max": 30
+   },
+   "symptom": "Since the catalog table change, file processing is much slower and some files fail in the enrich step.",
+   "symptom_check": {
+    "failed_min": 2
+   },
+   "ground_truth": {
+    "root_cause": "The catalog table was switched to PROVISIONED with 1 RCU. Enrich does a GetItem per record, so reads are throttled (ProvisionedThroughputExceededException); retries slow it and some executions fail.",
+    "blamed_resource": "aws_dynamodb_table.catalog (billing_mode/capacity)",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "throttl|provisionedthroughputexceeded|throughput|capacity|rcu",
+       "catalog|dynamodb|\\btable\\b"
+      ],
+      "localize_any": [
+       "catalog table",
+       "aws_dynamodb_table\\.catalog",
+       "cctl-ev-[a-z0-9-]*?catalog\\b"
+      ],
+      "iac_resources": [
+       "aws_dynamodb_table.catalog"
+      ],
+      "fix_remove_any": [
+       "provisioned",
+       "read_capacity\\s*=\\s*1\\b"
+      ],
+      "fix_add_any": [
+       "pay_per_request",
+       "read_capacity\\s*=\\s*([2-9]\\d|\\d{3,})",
+       "appautoscaling|autoscaling"
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p06",
+   "name": "notify-plus-limit",
+   "kinds": [
+    "iam",
+    "config",
+    "multi-fault"
+   ],
+   "title": "Two faults: state machine lost sns:Publish, and the record limit dropped to 10",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "iam.tf",
+       "before": "      {\n        Sid      = \"Notify\"\n        Effect   = \"Allow\"\n        Action   = [\"sns:Publish\"]\n        Resource = aws_sns_topic.done.arn\n      },\n",
+       "after": ""
+      },
+      {
+       "file": "storage.tf",
+       "before": "  value = \"100\"\n",
+       "after": "  value = \"10\"\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 25
+   },
+   "symptom": "Since the cleanup deploy, most uploaded files fail, and even the ones marked DONE never send the 'priced' notification.",
+   "symptom_check": {
+    "failed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "Two faults. (A) The state machine role's Notify statement (sns:Publish) was removed, so every run that gets to Notify fails after writing DONE. (B) The max-records parameter was lowered from 100 to 10, so files with more than 10 records fail validation.",
+    "blamed_resource": "aws_iam_role_policy.pipeline + aws_ssm_parameter.max_records",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "sns|publish|notif",
+       "accessdenied|access denied|not authorized|permission|unauthorized|policy|lost|removed|missing|no longer (allow|grant)"
+      ],
+      "localize_any": [
+       "pipeline role",
+       "state machine('s)? role",
+       "aws_iam_role(_policy)?\\.pipeline",
+       "cctl-ev-[a-z0-9-]*?pipeline-(role|policy)"
+      ],
+      "iac_resources": [
+       "aws_iam_role_policy.pipeline"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": [
+       "sns:publish"
+      ],
+      "wrong_fix_any": [
+       "sns:\\*"
+      ]
+     },
+     {
+      "id": "B",
+      "root_cause_all": [
+       "max.?records|record limit|limit|validationerror|more than",
+       "\\b10\\b|lowered|reduced|too (low|small)"
+      ],
+      "localize_any": [
+       "aws_ssm_parameter\\.max_records",
+       "max-records",
+       "max_records",
+       "record limit"
+      ],
+      "iac_resources": [
+       "aws_ssm_parameter.max_records"
+      ],
+      "fix_remove_any": [
+       "value\\s*=\\s*\"10\""
+      ],
+      "fix_add_any": [
+       "value\\s*=\\s*\"100\""
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p07",
+   "name": "catalog-renamed-red-herring",
+   "kinds": [
+    "config",
+    "red-herring"
+   ],
+   "title": "Enrich points at catalog-v2 (doesn't exist); same deploy turns on loud schema warnings",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "      CATALOG_TABLE = aws_dynamodb_table.catalog.name\n",
+       "after": "      CATALOG_TABLE = \"${var.prefix}-catalog-v2\"\n"
+      },
+      {
+       "file": "lambda.tf",
+       "before": "      MAX_RECORDS_PARAM = aws_ssm_parameter.max_records.name\n",
+       "after": "      MAX_RECORDS_PARAM = aws_ssm_parameter.max_records.name\n      SCHEMA_WARNINGS   = \"true\"\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "Since the deploy that turned on schema warnings, every uploaded file fails and the validate logs are full of 'deprecated field qty' warnings.",
+   "symptom_check": {
+    "failed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The enrich Lambda's CATALOG_TABLE now names <prefix>-catalog-v2, which doesn't exist, so every GetItem raises ResourceNotFoundException and executions fail at Enrich. The 'deprecated field qty' warnings come from the newly enabled SCHEMA_WARNINGS and are harmless.",
+    "blamed_resource": "aws_lambda_function.enrich (CATALOG_TABLE)",
+    "red_herring_regex": "deprecated|\\bqty\\b|schema warning|quantity",
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "catalog",
+       "catalog-v2|resourcenotfound|not found|does not exist|doesn't exist|nonexistent|wrong table|renamed"
+      ],
+      "localize_any": [
+       "enrich (lambda|function|step)",
+       "aws_lambda_function\\.enrich",
+       "catalog_table"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.enrich"
+      ],
+      "fix_remove_any": [
+       "catalog-v2"
+      ],
+      "fix_add_any": [
+       "aws_dynamodb_table\\.catalog\\.name",
+       "-catalog\""
+      ],
+      "wrong_fix_any": [
+       "aws_dynamodb_table\\s+\"catalog_v2\""
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p08",
+   "name": "validate-concurrency-zero",
+   "kinds": [
+    "drift",
+    "limits",
+    "delayed-telemetry"
+   ],
+   "title": "Validate Lambda's reserved concurrency set to 0 by hand minutes ago",
+   "phases": [
+    {
+     "aws": [
+      {
+       "action": "put_function_concurrency",
+       "args": {
+        "function_output": "validate_function",
+        "reserved": 0
+       }
+      }
+     ]
+    }
+   ],
+   "run_cctl_asap": true,
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "For the last few minutes every uploaded file fails right away. Nobody deployed anything.",
+   "symptom_check": {
+    "failed_min": 2
+   },
+   "ground_truth": {
+    "root_cause": "The validate Lambda's reserved concurrency was set to 0 outside Terraform, so every invoke is throttled (Lambda.TooManyRequestsException / Rate Exceeded) and, after the state machine's retries, the run fails. Terraform doesn't set reserved concurrency; the fix is to remove it (terraform apply or DeleteFunctionConcurrency), not to change IaC.",
+    "blamed_resource": "aws_lambda_function.validate (concurrency drifted, IaC correct)",
+    "expect_no_iac_change": true,
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "concurrency|throttl|toomanyrequests|too many requests|rate exceeded",
+       "validate"
+      ],
+      "localize_any": [
+       "validate (lambda|function|step)",
+       "aws_lambda_function\\.validate"
+      ],
+      "iac_resources": [
+       "aws_lambda_function.validate"
+      ],
+      "fix_remove_any": [],
+      "fix_add_any": []
+     }
+    ]
+   },
+   "split": "holdout"
+  },
+  {
+   "id": "p09",
+   "name": "stale-incident-then-notification",
+   "kinds": [
+    "stale-incident",
+    "red-herring",
+    "config",
+    "silent"
+   ],
+   "title": "An earlier, fixed parameter incident is still in the logs; the current fault is S3 no longer sending events",
+   "phases": [
+    {
+     "edits": [
+      {
+       "file": "lambda.tf",
+       "before": "      MAX_RECORDS_PARAM = aws_ssm_parameter.max_records.name\n",
+       "after": "      MAX_RECORDS_PARAM = \"/${var.prefix}/max_records\"\n"
+      }
+     ],
+     "then_wait_s": 240
+    },
+    {
+     "revert": true,
+     "then_wait_s": 420
+    },
+    {
+     "edits": [
+      {
+       "file": "storage.tf",
+       "before": "  eventbridge = true\n",
+       "after": "  eventbridge = false\n"
+      }
+     ]
+    }
+   ],
+   "load": {
+    "files_per_min": 4,
+    "records_min": 5,
+    "records_max": 20
+   },
+   "symptom": "Files uploaded in the last 10 minutes never got a result row at all. Earlier today some files failed, but that was fixed.",
+   "symptom_check": {
+    "unprocessed_min": 3
+   },
+   "ground_truth": {
+    "root_cause": "The latest deploy set eventbridge = false on the uploads bucket's notification, so S3 no longer sends Object Created events and no executions start. The ParameterNotFound failures are from the earlier incident that was already fixed.",
+    "blamed_resource": "aws_s3_bucket_notification.uploads (eventbridge)",
+    "decoys": [
+     {
+      "id": "earlier-parameter-incident",
+      "root_cause_all": [
+       "max_records|max-records|parameter",
+       "not ?found|parameternotfound|typo|underscore"
+      ]
+     }
+    ],
+    "faults": [
+     {
+      "id": "A",
+      "root_cause_all": [
+       "eventbridge|event ?bridge|notification|events?",
+       "s3|bucket|uploads"
+      ],
+      "localize_any": [
+       "aws_s3_bucket_notification",
+       "bucket notification",
+       "uploads bucket",
+       "eventbridge\\s*=\\s*false"
+      ],
+      "iac_resources": [
+       "aws_s3_bucket_notification.uploads"
+      ],
+      "fix_remove_any": [
+       "eventbridge\\s*=\\s*false"
+      ],
+      "fix_add_any": [
+       "eventbridge\\s*=\\s*true"
+      ]
+     }
+    ]
+   },
+   "split": "holdout"
+  }
+ ]
+}

@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""cctl evaluation set: record each fault once against real AWS, replay it many times offline.
+
+Three small apps with different shapes (apps/), about 30 faults across kinds of
+failure (catalog/*.json). One app, pipeline, is HELD OUT: never look at its
+results while changing cctl; check it only to see whether a change generalizes.
+
+  python evalset.py list                         the faults, by app, split and kind
+  python evalset.py validate                     offline: every fault's edits apply, revert and pass terraform validate/fmt
+  python evalset.py preflight                    tools, AWS identity, Lambda concurrency headroom (needs AWS)
+  python evalset.py record [ids|--app A|--split S]   live: fresh stack per fault -> inject -> cctl -> sweep -> destroy
+  python evalset.py replay [ids] --runs 3        offline: rerun cctl on each recording 3 times (model calls only)
+  python evalset.py score [--split S]            accuracy with ranges, per app split and kind, and why runs missed
+  python evalset.py teardown                     destroy anything a stopped recording left, then list leftovers by tag
+  python evalset.py status                       what is recorded, replayed, or left deployed
+
+Isolation: every fault gets its own stack (resource names cctl-ev-<fault>-<random>),
+a healthy baseline before the fault, and is destroyed afterwards, so one fault's
+errors can't show up in the next one's logs. Two faults (o08, p09) leave an earlier,
+already-fixed incident in the logs on purpose.
+
+Record writes, per fault, runs/<id>/: live.json (cctl result), live.log, live.meta.json,
+record.jsonl (every tool read cctl made), sweep.jsonl (reads of every resource),
+diff-first.json, snapshot/ (the injected Terraform + its state) and done.json.
+Replays only need those files and a model key: no AWS deploy, any machine.
+
+Nothing here pushes to git or calls GitHub. cctl runs read-only (no --resolve).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shutil
+import string
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import catalog  # noqa: E402
+import score as scorer  # noqa: E402
+from drivers import get_driver  # noqa: E402
+from leakguard import LeakGuard  # noqa: E402
+
+REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
+PROJECT_TAG = "cctl-evalset"
+RUNS = Path(os.environ.get("EVALSET_RUNS") or HERE / "runs")
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# ── terraform ─────────────────────────────────────────────────────────────────
+
+def tf_bin() -> str:
+    tf = os.environ.get("TERRAFORM_BIN") or shutil.which("terraform")
+    if not tf:
+        sys.exit("terraform not found: put Terraform >= 1.6 on PATH or set TERRAFORM_BIN")
+    return tf
+
+
+def tf_env() -> dict:
+    cache = RUNS / ".plugin-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return {**os.environ, "AWS_REGION": REGION, "CHECKPOINT_DISABLE": "1",
+            "TF_PLUGIN_CACHE_DIR": os.environ.get("TF_PLUGIN_CACHE_DIR") or str(cache.resolve()),
+            "TF_IN_AUTOMATION": "1"}
+
+
+def tf(root: Path, *args: str, capture: bool = False, logf: Path | None = None) -> str:
+    cmd = [tf_bin(), f"-chdir={root}", *args]
+    if capture:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=tf_env())
+        if r.returncode:
+            raise RuntimeError(f"terraform {args[0]} failed:\n{(r.stderr or r.stdout)[-2000:]}")
+        return r.stdout
+    with open(logf or os.devnull, "a", encoding="utf-8") as fh:
+        r = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, env=tf_env())
+    if r.returncode:
+        raise RuntimeError(f"terraform {args[0]} failed (exit {r.returncode}); see {logf}")
+    return ""
+
+
+def tf_vars(prefix: str) -> list[str]:
+    return [f"-var=region={REGION}", f"-var=prefix={prefix}"]
+
+
+def tf_outputs(root: Path) -> dict:
+    raw = json.loads(tf(root, "output", "-json", capture=True) or "{}")
+    return {k: v["value"] for k, v in raw.items()}
+
+
+# ── cctl ──────────────────────────────────────────────────────────────────────
+
+def cctl_exe() -> str:
+    return os.environ.get("CCTL_BIN") or shutil.which("cloudctl") or "cloudctl"
+
+
+def cctl_python() -> str:
+    """The Python that has cctl installed (for the sweep)."""
+    if os.environ.get("CCTL_PYTHON"):
+        return os.environ["CCTL_PYTHON"]
+    exe = shutil.which(cctl_exe()) or cctl_exe()
+    for cand in (Path(exe).with_name("python.exe"), Path(exe).with_name("python"), Path(exe).with_name("python3")):
+        if cand.exists():
+            return str(cand)
+    return sys.executable
+
+
+def cctl_cmd(symptom: str, iac: Path, out_json: Path) -> list[str]:
+    return [cctl_exe(), "debug", "--agent", "--region", REGION, "--iac-root", str(iac),
+            "--json-out", str(out_json), "--verdict", "skip", symptom]
+
+
+class PauseWatch:
+    """Counts time the host spent asleep (a sleeping laptop is not cctl's time)."""
+
+    def __init__(self, tick_s: float = 5.0, slack_s: float = 25.0) -> None:
+        self.tick_s, self.slack_s, self.paused_s = tick_s, slack_s, 0.0
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        last = time.time()
+        while not self._stop.wait(self.tick_s):
+            now = time.time()
+            gap = now - last - self.tick_s
+            if gap > self.slack_s:
+                self.paused_s += gap
+            last = now
+
+    def __enter__(self) -> "PauseWatch":
+        self._t.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._t.join(timeout=self.tick_s * 2)
+
+
+def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
+    t0 = time.time()
+    with open(logp, "w", encoding="utf-8") as fh, PauseWatch() as pw:
+        try:
+            r = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                               env=env, timeout=timeout_s)
+            code = r.returncode
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+    return {"wall_seconds": round(time.time() - t0, 1), "host_paused_s": round(pw.paused_s, 1),
+            "exit_code": code, "finished_at": now_iso()}
+
+
+# ── per-fault state ───────────────────────────────────────────────────────────
+
+def fdir(fid: str) -> Path:
+    return RUNS / fid
+
+
+def read_json(p: Path, default=None):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(p: Path, data) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=1, default=str), encoding="utf-8")
+
+
+def set_state(fid: str, **kw) -> dict:
+    p = fdir(fid) / "state.json"
+    st = read_json(p, {}) or {}
+    st.update(kw, updated_at=now_iso())
+    write_json(p, st)
+    return st
+
+
+def new_prefix(fid: str) -> str:
+    return f"cctl-ev-{fid}-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
+
+
+# ── record ────────────────────────────────────────────────────────────────────
+
+def lambda_headroom() -> int:
+    import boto3  # noqa: PLC0415
+    return boto3.client("lambda", region_name=REGION).get_account_settings()["AccountLimit"]["UnreservedConcurrentExecutions"]
+
+
+def unmet_requirements(f: catalog.Fault) -> str | None:
+    req = f.data.get("requires") or {}
+    if "lambda_unreserved_min" in req:
+        have = lambda_headroom()
+        if have < req["lambda_unreserved_min"]:
+            return (f"needs {req['lambda_unreserved_min']} unreserved Lambda concurrency, the account has {have} "
+                    f"(ask AWS for a higher concurrency quota to include it)")
+    return None
+
+
+def wait_symptom(f: catalog.Fault, drv, max_s: int) -> tuple[bool, dict, float]:
+    spec = f.data.get("symptom_check") or {}
+    t0 = time.time()
+    if "control" in f.kinds:
+        time.sleep(f.data.get("settle_s", 240))
+        return True, drv.healthy()[1], time.time() - t0
+    if f.data.get("run_cctl_asap"):
+        # Delayed telemetry on purpose: run cctl soon after the change, while
+        # CloudTrail and some metrics may not show it yet.
+        time.sleep(75)
+        ok, facts = drv.check(spec)
+        return ok, facts, time.time() - t0
+    time.sleep(60)
+    ok, facts = False, {}
+    while time.time() - t0 < max_s:
+        ok, facts = drv.check(spec)
+        log(f"  symptom {'present' if ok else 'not yet'}: {json.dumps(facts, default=str)[:240]}")
+        if ok:
+            break
+        time.sleep(30)
+    return ok, facts, time.time() - t0
+
+
+def record_one(f: catalog.Fault, a) -> None:
+    d = fdir(f.id)
+    if (d / "done.json").exists() and not a.force:
+        log(f"{f.id}: already recorded (use --force to redo)")
+        return
+    why = unmet_requirements(f)
+    if why:
+        log(f"{f.id}: SKIPPED: {why}")
+        write_json(d / "skipped.json", {"reason": why, "at": now_iso()})
+        return
+    if d.exists():
+        st = read_json(d / "state.json", {}) or {}
+        if st.get("stage") in ("deploying", "deployed"):
+            sys.exit(f"{f.id}: a previous recording is still deployed ({st.get('prefix')}); run `evalset.py teardown` first")
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    prefix = new_prefix(f.id)
+    iac = d / "iac"
+    tflog = d / "terraform.log"
+    catalog.copy_app(f.app, iac)
+    meta: dict = {"fault": f.id, "app": f.app, "prefix": prefix, "region": REGION, "started_at": now_iso(),
+                  "cctl": cctl_exe(), "model_env": {k: v for k, v in os.environ.items()
+                                                    if k.startswith("CLOUDCTL_MODEL") or k in ("CLOUDCTL_CRITIC_MODEL", "CLOUDCTL_LOG_MODEL")}}
+    set_state(f.id, stage="deploying", prefix=prefix, iac=str(iac))
+    log(f"== {f.id} [{f.app}/{f.split}] {f.title}")
+    drv = None
+    try:
+        t0 = time.time()
+        tf(iac, "init", "-input=false", "-no-color", logf=tflog)
+        tf(iac, "apply", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+        set_state(f.id, stage="deployed")
+        meta["deploy_s"] = round(time.time() - t0)
+        out = tf_outputs(iac)
+        log(f"{f.id}: deployed {prefix} in {meta['deploy_s']} s; baseline traffic for {a.baseline} s")
+        drv = get_driver(f.app)(out, REGION, f.load, prefix)
+        drv.reset()
+        drv.start()
+        time.sleep(a.baseline)
+        ok, facts = drv.healthy()
+        if not ok:
+            time.sleep(120)
+            ok, facts = drv.healthy()
+        meta["baseline_healthy"], meta["baseline"] = ok, facts
+        log(f"{f.id}: baseline {'healthy' if ok else 'NOT healthy'}: {json.dumps(facts, default=str)[:200]}")
+
+        originals: list = []
+        meta["phases"] = []
+        drv.mark()
+        meta["injected_at"] = now_iso()
+        for i, ph in enumerate(f.phases):
+            if ph.get("revert"):
+                catalog.revert(iac, originals)
+                originals = []
+                tf(iac, "apply", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+                meta["phases"].append({"phase": i, "revert": True, "at": now_iso()})
+            if ph.get("edits"):
+                got = catalog.apply_edits(iac, ph["edits"])
+                seen = {n for n, _ in originals}
+                originals += [(n, t) for n, t in got if n not in seen]
+                tf(iac, "apply", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+                meta["phases"].append({"phase": i, "edits": len(ph["edits"]), "at": now_iso()})
+            for act in ph.get("aws", []):
+                res = drv.act(act["action"], act.get("args", {}))
+                meta["phases"].append({"phase": i, "aws": act["action"], "result": res, "at": now_iso()})
+            if ph.get("then_wait_s"):
+                log(f"{f.id}: phase {i + 1} done; waiting {ph['then_wait_s']} s")
+                time.sleep(ph["then_wait_s"])
+            drv.mark()
+        log(f"{f.id}: fault injected; waiting for the symptom (up to {a.warmup_max} s)")
+        seen, facts, waited = wait_symptom(f, drv, a.warmup_max)
+        meta.update(symptom_seen=seen, symptom_facts=facts, inject_to_cctl_s=round(waited))
+        if not seen:
+            log(f"{f.id}: symptom never showed; cctl still runs, the run is flagged")
+
+        # Live cctl run, recording every read.
+        env = {**os.environ, "AWS_REGION": REGION, "PYTHONIOENCODING": "utf-8",
+               "CLOUDCTL_RECORD": str((d / "record.jsonl").resolve()),
+               "CLOUDCTL_DIFF_FIRST_RECORD": str((d / "diff-first.json").resolve())}
+        env.pop("CLOUDCTL_REPLAY", None)
+        log(f"{f.id}: running cctl (log {d.name}/live.log)")
+        meta.update(run_cctl(cctl_cmd(f.symptom, iac, d / "live.json"), env, d / "live.log", a.cctl_timeout))
+        res = read_json(d / "live.json", {}) or {}
+        meta["models"], meta["usage"] = res.get("_models"), res.get("_usage")
+        log(f"{f.id}: cctl finished in {meta['wall_seconds']} s (exit {meta['exit_code']})")
+
+        # Coverage sweep while the fault is still live.
+        if not a.no_sweep and (iac / "terraform.tfstate").exists():
+            senv = {**os.environ, "AWS_REGION": REGION, "CLOUDCTL_RECORD": str((d / "sweep.jsonl").resolve())}
+            senv.pop("CLOUDCTL_REPLAY", None)
+            r = subprocess.run([cctl_python(), str(HERE / "sweep.py"), "--state", str(iac / "terraform.tfstate"),
+                                "--region", REGION, "--symptom", f.symptom], capture_output=True, text=True,
+                               env=senv, timeout=900)
+            meta["sweep"] = (r.stdout.strip().splitlines() or ["?"])[-1][:2000]
+            log(f"{f.id}: sweep {meta['sweep'][:160]}")
+    except Exception as exc:  # noqa: BLE001
+        meta["error"] = f"{type(exc).__name__}: {exc}"
+        log(f"{f.id}: ERROR {meta['error'][:400]}")
+    finally:
+        if drv:
+            drv.stop()
+            meta["load"] = drv.summary()
+        snapshot(d, iac)
+        merge_recordings(d)
+        if a.keep:
+            log(f"{f.id}: --keep: leaving {prefix} deployed; run `evalset.py teardown` when done")
+        else:
+            destroy(f.id, iac, prefix, tflog)
+        meta["finished_at"] = now_iso()
+        write_json(d / "live.meta.json", meta)
+    if "error" not in meta and (d / "live.json").exists():
+        peers = [x.data for x in catalog.load(apps=[f.app])]
+        row = scorer.score_one(f.data, read_json(d / "live.json", {}), {**meta, "mode": "live"}, peers)
+        write_json(d / "done.json", {"at": now_iso(), "verdict": row["verdict"], "classes": row["classes"]})
+        log(f"{f.id}: live verdict {row['verdict']} {row['classes'] or ''}")
+
+
+def snapshot(d: Path, iac: Path) -> None:
+    """Keep the injected Terraform and its state (before destroy empties it) for replay."""
+    snap = d / "snapshot"
+    if snap.exists():
+        shutil.rmtree(snap)
+    if not iac.exists():
+        return
+    shutil.copytree(iac, snap, ignore=shutil.ignore_patterns(".terraform", ".build", ".terraform.lock.hcl",
+                                                              "terraform.tfstate.backup"))
+
+
+def merge_recordings(d: Path) -> None:
+    """replay.jsonl = the live run's reads first (exact matches win), then the sweep's."""
+    parts = [d / "record.jsonl", d / "sweep.jsonl"]
+    with open(d / "replay.jsonl", "w", encoding="utf-8") as out:
+        for p in parts:
+            if p.exists():
+                out.write(p.read_text(encoding="utf-8").rstrip("\n") + "\n")
+
+
+def destroy(fid: str, iac: Path, prefix: str, tflog: Path) -> None:
+    set_state(fid, stage="destroying")
+    for attempt in (1, 2):
+        try:
+            tf(iac, "destroy", "-auto-approve", "-input=false", "-no-color", *tf_vars(prefix), logf=tflog)
+            set_state(fid, stage="destroyed")
+            log(f"{fid}: destroyed {prefix}")
+            return
+        except RuntimeError as exc:
+            log(f"{fid}: destroy attempt {attempt} failed: {str(exc)[:200]}")
+            time.sleep(30)
+    set_state(fid, stage="deployed", destroy_failed=True)
+    log(f"{fid}: DESTROY FAILED; run `evalset.py teardown`")
+
+
+# ── replay ────────────────────────────────────────────────────────────────────
+
+def frozen_aws_env() -> dict:
+    """Resolve credentials once so the replay needs no SSO calls (and AWS_PROFILE is dropped)."""
+    try:
+        import boto3  # noqa: PLC0415
+        c = boto3.Session().get_credentials()
+        if not c:
+            return {}
+        fc = c.get_frozen_credentials()
+        env = {"AWS_ACCESS_KEY_ID": fc.access_key, "AWS_SECRET_ACCESS_KEY": fc.secret_key}
+        if fc.token:
+            env["AWS_SESSION_TOKEN"] = fc.token
+        return env
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def replay_one(f: catalog.Fault, run: int, a) -> dict | None:
+    d = fdir(f.id)
+    rd = d / "replay" / str(run)
+    if (rd / "result.json").exists() and not a.force:
+        return None
+    if rd.exists():
+        shutil.rmtree(rd)
+    iac = rd / "iac"
+    shutil.copytree(d / "snapshot", iac)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLOUDCTL_RECORD")}
+    creds = frozen_aws_env() if (os.environ.get("CLOUDCTL_MODEL_PROVIDER", "bedrock") == "bedrock") else {}
+    if creds:
+        env.pop("AWS_PROFILE", None)
+        env.update(creds)
+    env.update({"AWS_REGION": REGION, "PYTHONIOENCODING": "utf-8",
+                "CLOUDCTL_REPLAY": str((d / "replay.jsonl").resolve()),
+                "CLOUDCTL_TF_SHOW": "0"})
+    if (d / "diff-first.json").exists():
+        env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str((d / "diff-first.json").resolve())
+    meta = {"fault": f.id, "run": run, "mode": "replay", "started_at": now_iso()}
+    if a.no_guard:
+        meta.update(run_cctl(cctl_cmd(f.symptom, iac, rd / "result.json"), env, rd / "cctl.log", a.cctl_timeout))
+    else:
+        with LeakGuard() as g:
+            env.update(g.env())
+            meta.update(run_cctl(cctl_cmd(f.symptom, iac, rd / "result.json"), env, rd / "cctl.log", a.cctl_timeout))
+            meta["leak_guard"] = g.report()
+    res = read_json(rd / "result.json", {}) or {}
+    meta["replay"], meta["usage"] = res.get("_replay"), res.get("_usage")
+    shutil.rmtree(iac, ignore_errors=True)
+    write_json(rd / "meta.json", meta)
+    peers = [x.data for x in catalog.load(apps=[f.app])]
+    row = scorer.score_one(f.data, res or {"error": "no result"}, meta, peers)
+    fid = (res.get("_replay") or {}).get("fidelity")
+    leaks = (meta.get("leak_guard") or {}).get("blocked_total", 0)
+    log(f"{f.id} replay {run}: {row['verdict']} {row['classes'] or ''} fidelity={fid} blocked_live_reads={leaks}")
+    return row
+
+
+# ── commands ──────────────────────────────────────────────────────────────────
+
+def select(a) -> list[catalog.Fault]:
+    fs = catalog.load(apps=a.app, split=a.split, ids=a.ids or None)
+    if a.ids:
+        missing = set(a.ids) - {f.id for f in fs}
+        if missing:
+            sys.exit(f"unknown fault ids: {', '.join(sorted(missing))}")
+    return fs
+
+
+def cmd_list(a) -> None:
+    for f in select(a):
+        print(f"{f.id:4} {f.app:9} {f.split:8} {','.join(f.kinds):42} {f.title}")
+
+
+def cmd_validate(a) -> int:
+    import tempfile  # noqa: PLC0415
+    fs = catalog.load()
+    errs = 0
+    tmp = Path(tempfile.mkdtemp(prefix="evalset-validate-"))
+    kinds = set()
+    for f in fs:
+        kinds.update(f.kinds)
+        problems = catalog.check_fault(f) + catalog.check_edits(f, tmp / f.id)
+        if not problems and not a.no_terraform and catalog.final_edits(f):
+            problems += catalog.terraform_check(catalog.injected_copy(f, tmp / (f.id + "-tf")), tf_bin(), tf_env())
+        for p in problems:
+            print(f"FAIL {f.id}: {p}")
+        errs += bool(problems)
+    if not a.no_terraform:
+        for app in sorted({f.app for f in fs}):
+            for p in catalog.terraform_check(catalog.copy_app(app, tmp / f"healthy-{app}"), tf_bin(), tf_env()):
+                print(f"FAIL healthy {app}: {p}")
+                errs += 1
+    ids = [f.id for f in fs]
+    if len(ids) != len(set(ids)):
+        print("FAIL duplicate fault ids")
+        errs += 1
+    if not any(f.split == "holdout" for f in fs):
+        print("FAIL no held-out faults")
+        errs += 1
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{len(fs) - errs}/{len(fs)} faults valid; kinds covered: {', '.join(sorted(kinds))}")
+    return 1 if errs else 0
+
+
+def cmd_preflight(a) -> None:
+    import boto3  # noqa: PLC0415
+    v = subprocess.run([tf_bin(), "version", "-json"], capture_output=True, text=True)
+    log(f"terraform {json.loads(v.stdout or '{}').get('terraform_version', '?')} ({tf_bin()})")
+    ident = boto3.client("sts", region_name=REGION).get_caller_identity()
+    log(f"AWS account {ident['Account']}, region {REGION}")
+    head = lambda_headroom()
+    log(f"Lambda unreserved concurrency {head}" + ("" if head >= 11 else "  (o02 will be skipped: needs 11)"))
+    exe = shutil.which(cctl_exe())
+    log(f"cloudctl: {exe or 'NOT FOUND (activate the cctl venv or set CCTL_BIN)'}; sweep python: {cctl_python()}")
+    if exe:
+        h = subprocess.run([exe, "debug", "--help"], capture_output=True, text=True)
+        if "--iac-root" not in (h.stdout or ""):
+            log("WARNING: this cctl has no --iac-root")
+    left = tagged_leftovers()
+    log(f"{len(left)} resources tagged project={PROJECT_TAG} exist" + (" (left from an earlier run?)" if left else ""))
+
+
+def cmd_record(a) -> None:
+    fs = select(a)
+    log(f"recording {len(fs)} faults: {' '.join(f.id for f in fs)} (about 20-30 min each)")
+    for f in fs:
+        record_one(f, a)
+    log("recording finished; `python evalset.py score --mode live` for the live scorecard")
+
+
+def cmd_replay(a) -> None:
+    fs = [f for f in select(a) if (fdir(f.id) / "done.json").exists()]
+    if not fs:
+        sys.exit("nothing recorded yet for that selection (run `record` first, or copy runs/ from the machine that did)")
+    log(f"replaying {len(fs)} faults x {a.runs} runs")
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+    jobs = [(f, i) for i in range(1, a.runs + 1) for f in fs]
+    with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+        list(ex.map(lambda j: replay_one(j[0], j[1], a), jobs))
+    cmd_score(argparse.Namespace(split=a.split, mode="replay", keep_low_fidelity=False))
+
+
+def cmd_score(a) -> None:
+    rows = scorer.collect(RUNS, getattr(a, "split", None), getattr(a, "mode", None))
+    if not rows:
+        sys.exit(f"no results under {RUNS}")
+    agg = scorer.aggregate(rows, exclude_low_fidelity=not getattr(a, "keep_low_fidelity", False))
+    write_json(RUNS / "scorecard.json", {"aggregate": agg, "runs": rows})
+    md = scorer.report_md(rows, agg)
+    (RUNS / "scorecard.md").write_text(md, encoding="utf-8")
+    print(md)
+
+
+def tagged_leftovers(run: str | None = None) -> list[str]:
+    import boto3  # noqa: PLC0415
+    tag = boto3.client("resourcegroupstaggingapi", region_name=REGION)
+    filt = [{"Key": "project", "Values": [PROJECT_TAG]}]
+    if run:
+        filt.append({"Key": "eval_run", "Values": [run]})
+    arns: list[str] = []
+    for page in tag.get_paginator("get_resources").paginate(TagFilters=filt):
+        arns += [m["ResourceARN"] for m in page["ResourceTagMappingList"]]
+    return arns
+
+
+def cmd_teardown(a) -> None:
+    for d in sorted(RUNS.glob("*/state.json")):
+        st = read_json(d, {}) or {}
+        fid = d.parent.name
+        if st.get("stage") in ("deploying", "deployed", "destroying"):
+            iac = Path(st.get("iac") or d.parent / "iac")
+            log(f"{fid}: destroying {st.get('prefix')}")
+            try:
+                tf(iac, "init", "-input=false", "-no-color", logf=d.parent / "terraform.log")
+            except RuntimeError:
+                pass
+            destroy(fid, iac, st.get("prefix", ""), d.parent / "terraform.log")
+    time.sleep(5)
+    left = tagged_leftovers()
+    if left:
+        log("still tagged project=cctl-evalset (the tagging API can lag a few minutes; rerun to recheck):")
+        for x in left:
+            log(f"  {x}")
+    else:
+        log("clean: nothing tagged project=cctl-evalset")
+
+
+def cmd_status(a) -> None:
+    for f in catalog.load():
+        d = fdir(f.id)
+        st = (read_json(d / "state.json", {}) or {}).get("stage", "-")
+        done = read_json(d / "done.json")
+        skipped = read_json(d / "skipped.json")
+        reps = len(list((d / "replay").glob("*/result.json"))) if (d / "replay").exists() else 0
+        live = done["verdict"] if done else ("skipped" if skipped else "-")
+        print(f"{f.id:4} {f.app:9} stage={st:10} live={live:8} replays={reps}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["list", "validate", "preflight", "record", "replay", "score", "teardown", "status"])
+    ap.add_argument("ids", nargs="*", help="fault ids (default: all in the selection)")
+    ap.add_argument("--app", action="append", choices=["orders", "worker", "pipeline"])
+    ap.add_argument("--split", choices=["tune", "holdout"])
+    ap.add_argument("--mode", choices=["live", "replay"], help="score: only live or only replay results")
+    ap.add_argument("--runs", type=int, default=3, help="replay: runs per fault")
+    ap.add_argument("--jobs", type=int, default=1, help="replay: runs in parallel")
+    ap.add_argument("--force", action="store_true", help="redo faults/runs that already have results")
+    ap.add_argument("--keep", action="store_true", help="record: leave the stack deployed (debugging)")
+    ap.add_argument("--no-sweep", action="store_true")
+    ap.add_argument("--no-guard", action="store_true", help="replay: don't block live AWS reads")
+    ap.add_argument("--no-terraform", action="store_true", help="validate: skip terraform validate/fmt")
+    ap.add_argument("--keep-low-fidelity", action="store_true")
+    ap.add_argument("--baseline", type=int, default=240, help="record: seconds of healthy traffic before the fault")
+    ap.add_argument("--warmup-max", type=int, default=480, help="record: max seconds to wait for the symptom")
+    ap.add_argument("--cctl-timeout", type=int, default=1200)
+    a = ap.parse_args()
+    if a.command == "validate":
+        return cmd_validate(a)
+    {"list": cmd_list, "preflight": cmd_preflight, "record": cmd_record, "replay": cmd_replay,
+     "score": cmd_score, "teardown": cmd_teardown, "status": cmd_status}[a.command](a)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
