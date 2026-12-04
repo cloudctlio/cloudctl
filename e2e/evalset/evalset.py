@@ -265,6 +265,23 @@ class BaselineUnhealthy(Exception):
         self.facts = facts
 
 
+# A laptop that sleeps between the app starting and cctl finishing leaves a gap in
+# the app's own logs and metrics. cctl then explains the gap, not the fault (w02 on
+# 2026-12-03: 30 min of standby during the baseline, cctl blamed "~29-minute gaps").
+SLEEP_LIMIT_S = 60
+
+
+class HostSlept(Exception):
+    def __init__(self, phase: str, seconds: float) -> None:
+        super().__init__(f"host slept {seconds:.0f} s during {phase}")
+        self.phase, self.seconds = phase, round(seconds, 1)
+
+
+def check_awake(pw: "PauseWatch", phase: str, limit_s: float = SLEEP_LIMIT_S) -> None:
+    if pw.paused_s > limit_s:
+        raise HostSlept(phase, pw.paused_s)
+
+
 def baseline_invalid(fid: str) -> str | None:
     """Why a recording can't be scored, or None. A recording made on an app that was
     already broken before the fault is about that breakage, not the fault."""
@@ -304,6 +321,7 @@ def record_one(f: catalog.Fault, a) -> None:
     set_state(f.id, stage="deploying", prefix=prefix, iac=str(iac))
     log(f"== {f.id} [{f.app}/{f.split}] {f.title}")
     drv = None
+    awake = None
     try:
         t0 = time.time()
         tf(iac, "init", "-input=false", "-no-color", logf=tflog)
@@ -318,11 +336,14 @@ def record_one(f: catalog.Fault, a) -> None:
         if rfacts:
             log(f"{f.id}: app ready={ready} {json.dumps(rfacts, default=str)}")
         drv.reset()
+        awake = PauseWatch().__enter__()
         drv.start()
         time.sleep(a.baseline)
+        check_awake(awake, "the baseline")
         ok, facts = drv.healthy()
         if not ok:
             time.sleep(120)
+            check_awake(awake, "the baseline")
             ok, facts = drv.healthy()
         meta["baseline_healthy"], meta["baseline"] = ok, facts
         log(f"{f.id}: baseline {'healthy' if ok else 'NOT healthy'}: {json.dumps(facts, default=str)[:200]}")
@@ -363,6 +384,7 @@ def record_one(f: catalog.Fault, a) -> None:
         log(f"{f.id}: fault injected; waiting for the symptom (up to {a.warmup_max} s)")
         seen, facts, waited = wait_symptom(f, drv, a.warmup_max)
         meta.update(symptom_seen=seen, symptom_facts=facts, inject_to_cctl_s=round(waited))
+        check_awake(awake, "the fault, before cctl ran")
         if not seen:
             log(f"{f.id}: symptom never showed; cctl still runs, the run is flagged")
 
@@ -379,6 +401,8 @@ def record_one(f: catalog.Fault, a) -> None:
         res = read_json(d / "live.json", {}) or {}
         meta["models"], meta["usage"] = res.get("_models"), res.get("_usage")
         log(f"{f.id}: cctl finished in {meta['wall_seconds']} s (exit {meta['exit_code']})")
+        if float(meta.get("host_paused_s") or 0) > SLEEP_LIMIT_S:
+            raise HostSlept("the cctl run", float(meta["host_paused_s"]))
 
         # Coverage sweep while the fault is still live.
         if not a.no_sweep and (iac / "terraform.tfstate").exists():
@@ -389,6 +413,16 @@ def record_one(f: catalog.Fault, a) -> None:
                                env=senv, timeout=900)
             meta["sweep"] = (r.stdout.strip().splitlines() or ["?"])[-1][:2000]
             log(f"{f.id}: sweep {meta['sweep'][:160]}")
+    except HostSlept as exc:
+        meta["invalid"] = "host_slept"
+        meta["host_slept"] = {"phase": exc.phase, "seconds": exc.seconds}
+        write_json(d / "invalid.json", {"at": now_iso(), "reason": "host_slept", "phase": exc.phase,
+                                        "seconds": exc.seconds,
+                                        "hint": "the computer slept, so the app's logs and metrics have a gap "
+                                                "cctl would explain instead of the fault; keep it awake "
+                                                "(lid open, plugged in) and record this fault again"})
+        log(f"{f.id}: INVALID: the computer slept {exc.seconds:.0f} s during {exc.phase}; "
+            f"not scored, tearing down (record it again with the computer kept awake)")
     except BaselineUnhealthy as exc:
         meta["invalid"] = "baseline_unhealthy"
         write_json(d / "invalid.json", {"at": now_iso(), "reason": "baseline_unhealthy", "baseline": exc.facts,
@@ -400,6 +434,9 @@ def record_one(f: catalog.Fault, a) -> None:
         meta["error"] = f"{type(exc).__name__}: {exc}"
         log(f"{f.id}: ERROR {meta['error'][:400]}")
     finally:
+        if awake is not None:
+            awake.__exit__()
+            meta["host_paused_s_total"] = round(awake.paused_s, 1)
         if drv:
             drv.stop()
             meta["load"] = drv.summary()

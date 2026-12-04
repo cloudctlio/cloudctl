@@ -584,3 +584,84 @@ class TestFixCheckTerraform:
         seen, meta = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin"})
         assert seen == "UNSET"
         assert meta["fix_check_terraform"] is None
+
+
+class TestHostSlept:
+    """A computer that sleeps between the app starting and cctl finishing leaves a gap
+    cctl would explain instead of the fault: the recording is invalid, not scored."""
+
+    def _setup(self, tmp_path, monkeypatch, paused_s, cctl_paused_s=0.0, healthy=True):
+        import types
+        import evalset
+        monkeypatch.setattr(evalset, "RUNS", tmp_path / "runs")
+        calls = []
+
+        class Drv:
+            def __init__(self, *a): pass
+            def reset(self): pass
+            def start(self): pass
+            def stop(self): pass
+            def mark(self): pass
+            def healthy(self): return healthy, {"done": 34}
+            def wait_ready(self): return True, {}
+            def diagnose(self): return {}
+            def summary(self): return {}
+            def act(self, *a): calls.append("act")
+
+        class FakePW:
+            def __init__(self, *a, **k): self.paused_s = paused_s
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        monkeypatch.setattr(evalset, "PauseWatch", FakePW)
+        monkeypatch.setattr(evalset, "tf", lambda root, *args, **kw: "")
+        monkeypatch.setattr(evalset, "tf_outputs", lambda root: {})
+        monkeypatch.setattr(evalset, "get_driver", lambda app: Drv)
+        monkeypatch.setattr(evalset.time, "sleep", lambda s: None)
+        monkeypatch.setattr(evalset, "destroy", lambda *a: calls.append("destroy"))
+        monkeypatch.setattr(evalset, "wait_symptom", lambda f, drv, m: (True, {}, 5))
+        monkeypatch.setattr(evalset, "run_cctl", lambda *a: calls.append("cctl") or {
+            "wall_seconds": 300, "host_paused_s": cctl_paused_s, "exit_code": 0})
+        monkeypatch.setattr(evalset, "cctl_exe", lambda: "cloudctl")
+        monkeypatch.setattr(evalset, "engine_env", lambda *a: {})
+        monkeypatch.setattr(evalset.catalog, "apply_edits", lambda *a: calls.append("inject") or [])
+        a = types.SimpleNamespace(force=False, baseline=0, warmup_max=0, cctl_timeout=1, no_sweep=True, keep=False,
+                                  allow_unhealthy_baseline=False, engine="today")
+        evalset.record_one(BY_ID["w02"], a)
+        return calls, tmp_path / "runs" / "w02"
+
+    def test_sleep_during_baseline_stops_before_the_fault(self, tmp_path, monkeypatch):
+        import json as _json
+        import evalset
+        calls, d = self._setup(tmp_path, monkeypatch, paused_s=1760.0)
+        assert "inject" not in calls and "cctl" not in calls and "destroy" in calls
+        inv = _json.loads((d / "invalid.json").read_text())
+        assert inv["reason"] == "host_slept" and inv["phase"] == "the baseline" and inv["seconds"] == 1760.0
+        assert not (d / "done.json").exists()
+        assert evalset.baseline_invalid("w02") == "host_slept"
+        rows = score.collect(tmp_path / "runs")
+        assert rows[0]["verdict"] == "INVALID" and rows[0]["invalid"] == "host_slept"
+
+    def test_sleep_during_cctl_is_not_scored(self, tmp_path, monkeypatch):
+        (tmp_path / "runs" / "w02").mkdir(parents=True)
+        (tmp_path / "runs" / "w02" / "live.json").write_text('{"root_cause": "x"}')
+        calls, d = self._setup(tmp_path, monkeypatch, paused_s=0.0, cctl_paused_s=400.0)
+        assert "cctl" in calls and "destroy" in calls
+        import json as _json
+        assert _json.loads((d / "invalid.json").read_text())["phase"] == "the cctl run"
+        assert not (d / "done.json").exists()
+
+    def test_short_pause_is_fine(self, tmp_path, monkeypatch):
+        calls, d = self._setup(tmp_path, monkeypatch, paused_s=30.0)
+        assert "inject" in calls and "cctl" in calls
+        assert not (d / "invalid.json").exists()
+
+    def test_check_awake_limit(self):
+        import evalset
+
+        class PW:
+            paused_s = 61.0
+        with pytest.raises(evalset.HostSlept):
+            evalset.check_awake(PW(), "x")
+        PW.paused_s = 59.0
+        evalset.check_awake(PW(), "x")

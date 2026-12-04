@@ -37,7 +37,11 @@ For each fault, `record`:
    after 2 more minutes, the fault is **not injected and cctl doesn't run**: the stack
    is destroyed and `runs/<fault>/invalid.json` says why. Whatever cctl found on an app
    that was already broken would be about that breakage, not the fault, so invalid
-   recordings are listed in the scorecard and never counted (live or replay);
+   recordings are listed in the scorecard and never counted (live or replay).
+   The same goes for a computer that sleeps for more than a minute between the app
+   starting and cctl finishing (`invalid.json` reason `host_slept`): the gap in the
+   app's logs and metrics would be what cctl explains. Keep a laptop plugged in with
+   the lid open;
 3. injects the fault: a "bad commit" (Terraform edits + apply) and/or an
    out-of-band change made with the AWS API, as written in `catalog/<app>.json`;
 4. waits until the symptom shows (queue backlog, 5xx, failed executions...);
