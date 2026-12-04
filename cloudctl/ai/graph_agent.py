@@ -1703,7 +1703,8 @@ def _run_branch(
         if b.bounded:
             cap = max(0, b.branch_tool_calls - len(tools_called))
         calls = [(tu["name"], tu["input"]) for tu in tus]
-        raws = _budget_mod.run_tools(b, phase, calls, _fetch_raw, per_call_cap=cap)
+        raws = _budget_mod.run_tools(b, phase, calls, _fetch_raw, per_call_cap=cap,
+                                     who=h.service)
         return [_post(n, i, r) for (n, i), r in zip(calls, raws)]
 
     def _tool_budget_left() -> bool:
@@ -1738,6 +1739,7 @@ def _run_branch(
             try:
                 resp = _budget_mod.converse(
                     b, bedrock, phase,
+                    activity=f"model reply for {h.service}",
                     modelId=_MODEL,
                     system=_sys(system_text),
                     messages=_conv(msgs),
@@ -4137,19 +4139,66 @@ def _after_falsify(state: GraphState) -> str:
 # critique must always run — it is the layer that tests causal relevance.
 
 
+# Which budget phase bounds each step, for the live status: a step still
+# running past its phase's end gets a plain "why this is taking longer" notice.
+_NODE_PHASE = {
+    "observe": "observe",
+    "diff_first": "triage",
+    "triage": "triage",
+    "investigate": "investigate",
+    "log_intelligence": "log_intelligence",
+}
+
+
+def _tracked(name: str, fn):
+    """Wrap a graph node so the run's live status shows it start and end,
+    with what it found (read from what the node returned; no model call)."""
+    import functools
+
+    from cloudctl.ai import progress as _progress
+
+    @functools.wraps(fn)
+    def _node(state):
+        b = _budget(state.get("session_id") if isinstance(state, dict) else None)
+        prog = _progress.of(b)
+        if not prog.active:
+            return fn(state)
+        deadline = b.phase_end(_NODE_PHASE.get(name, "verdict")) if b.bounded else None
+        prog.stage_start(name, deadline=deadline)
+        out, err = None, None
+        try:
+            out = fn(state)
+            return out
+        except BaseException as exc:
+            err = exc
+            raise
+        finally:
+            if err is None:
+                note, items = _progress.node_findings(name, out)
+            else:
+                # LangGraph's interrupt() raises to pause for a question.
+                note = ("has a question for you" if "Interrupt" in type(err).__name__
+                        else "stopped")
+                items = []
+            prog.stage_end(name, note)
+            for kind, msg in items:
+                prog.emit(kind, msg, name)
+    return _node
+
+
 def _build_graph():
     workflow = StateGraph(GraphState)
-    workflow.add_node("observe",           observe_node)              # VERDICT 0
-    workflow.add_node("diff_first",        diff_first_node)           # DIFF-FIRST
-    workflow.add_node("triage",            triage_node)
-    workflow.add_node("investigate",       investigate_node)
-    workflow.add_node("log_intelligence",  log_intelligence_node)   # PRISM A
-    workflow.add_node("discriminate",      discriminate_node)        # PRISM B
-    workflow.add_node("clarify",           clarify_node)              # VERDICT HITL
-    workflow.add_node("synthesize",        synthesize_node)
-    workflow.add_node("critique",          critique_node)
-    workflow.add_node("falsify",           falsify_node)             # Feature 4
-    workflow.add_node("reinvestigate",     reinvestigate_node)
+    workflow.add_node("observe",           _tracked("observe", observe_node))              # VERDICT 0
+    workflow.add_node("diff_first",        _tracked("diff_first", diff_first_node))           # DIFF-FIRST
+    workflow.add_node("triage",            _tracked("triage", triage_node))
+    workflow.add_node("investigate",       _tracked("investigate", investigate_node))
+    workflow.add_node("log_intelligence",  _tracked("log_intelligence", log_intelligence_node))   # PRISM A
+    workflow.add_node("discriminate",      _tracked("discriminate", discriminate_node))        # PRISM B
+    workflow.add_node("clarify",           _tracked("clarify", clarify_node))              # VERDICT HITL
+    workflow.add_node("synthesize",        _tracked("synthesize", synthesize_node))
+    workflow.add_node("critique",          _tracked("critique", critique_node))
+    workflow.add_node("falsify",           _tracked("falsify", falsify_node))             # Feature 4
+    workflow.add_node("reinvestigate",     _tracked("reinvestigate", reinvestigate_node))
 
     # Observe measures the symptom first; triage hypothesizes from measurement.
     # After triage: fan out in parallel to investigate + log_intelligence.
@@ -4259,10 +4308,17 @@ def debug_incident_graph(
                          # "cannot reproduce" on a live, ongoing incident).
     max_turns: int = 24,  # kept for interface compatibility
     iac_root: str | None = None,
+    progress=None,
 ) -> tuple[str, dict]:
     """
     LangGraph parallel hypothesis agent.
     Drop-in replacement for debug_incident_agent — same return signature.
+
+    `progress` (cloudctl.ai.progress.Progress) receives the live status:
+    each step as it starts and ends, the cloud reads, what was found so far
+    and why a step is taking longer than planned. A caller that passes one
+    owns its watchdog (start/stop) and may set its hard limit; without one
+    the run keeps its own, and the report's _progress records what it said.
     """
     from cloudctl.mcp.tools.debug import _get_account_id
     from cloudctl.ai.guardrails import (
@@ -4313,6 +4369,14 @@ def debug_incident_graph(
     _budget_mod.register(session_id, run_budget)
     _ceiling_s = _budget_mod.ceiling_s(run_budget)
     _ceiling_at = time.monotonic() + _ceiling_s
+    from cloudctl.ai import progress as _progress_mod
+    _own_progress = progress is None
+    prog = _progress_mod.Progress() if _own_progress else progress
+    prog.bind_budget(run_budget)
+    if prog.limit_at is None:
+        prog.set_limit(_ceiling_at)
+    if _own_progress:
+        prog.start_watchdog()
 
     initial_state = None if resume_thread else {
         "symptom": symptom,
@@ -4408,13 +4472,16 @@ def debug_incident_graph(
             question = (payload or {}).get("question", "Additional context?")
             import sys as _sys
             if _sys.stdin.isatty():
-                print(f"\n[agent] {question}")
-                _asked = time.monotonic()
-                try:
-                    answer = input("> ").strip()
-                finally:
-                    # Time a person spends answering is not the agent's time.
-                    _ceiling_at += time.monotonic() - _asked
+                with prog.waiting_for_user(question):
+                    print(f"\n[agent] {question}")
+                    _asked = time.monotonic()
+                    try:
+                        answer = input("> ").strip()
+                    finally:
+                        # Time a person spends answering is not the agent's time.
+                        _ceiling_at += time.monotonic() - _asked
+                        if prog.limit_at is not None:
+                            prog.set_limit(prog.limit_at + (time.monotonic() - _asked))
         except Exception:  # noqa: BLE001
             answer = ""
         final_state = _invoke_bounded(Command(resume=answer))
@@ -4424,6 +4491,9 @@ def debug_incident_graph(
         # of running on in the background (and competing with the next run).
         run_budget.cancel()
         _ABANDONED.set()
+        prog.emit(_progress_mod.SLOW,
+                  f"Stopped early ({_stop_reason['why'] or 'time limit'}): reporting the best "
+                  "answer found so far.", "run")
         try:
             snap = graph.get_state(invoke_config)
             checkpointed = dict(snap.values) if snap and snap.values else {}
@@ -4442,12 +4512,18 @@ def debug_incident_graph(
             "_usage": usage_report(),
             "_timing": run_budget.report(),
             "_models": _models_used(),
+            "_progress": prog.summary(),
         })
         _budget_mod.unregister(session_id)
+        if _own_progress:
+            prog.stop_watchdog()
         return json.dumps(report), checkpointed.get("all_fetched", {}) or {}
 
     parsed = final_state["final_report"]
     all_fetched = final_state.get("all_fetched", {})
+    # The checks after the graph (deployment source, grounding, diff-first)
+    # are one step in the live status.
+    prog.stage_start("grounding", "Checking the answer against the data", deadline=_ceiling_at)
 
     # Fold the observe node's MEASUREMENTS into the grounding corpus. The observe
     # node reads real metrics/logs but stored nothing in all_fetched, so a
@@ -4473,6 +4549,8 @@ def debug_incident_graph(
     parsed["_timing"] = run_budget.report()
     parsed["_models"] = _models_used()
     _budget_mod.unregister(session_id)
+    if _own_progress:
+        prog.stop_watchdog()
 
     # Resolution plumbing: lift deployment_source/iac_file_hint from any
     # get_deployment_info result gathered during investigation — the
@@ -4581,6 +4659,7 @@ def debug_incident_graph(
     finally:
         _df_clear(None)
 
+    prog.stage_end("grounding", f"confidence {parsed.get('confidence', '?')}")
     parsed = redact_output(parsed)
 
     reinvestigated = final_state.get("critique_round", 0) > 0
@@ -4633,4 +4712,5 @@ def debug_incident_graph(
         except Exception:  # noqa: BLE001
             log.debug("verify shadow failed to start", exc_info=True)
 
+    parsed["_progress"] = prog.summary()
     return json.dumps(parsed, indent=2), all_fetched

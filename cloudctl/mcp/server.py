@@ -39,6 +39,9 @@ _TOOLS = [
             "S3, Secrets Manager, SNS, SQS, ElastiCache, Kinesis, and EKS. "
             "Correlates a causal timeline, scores confidence, then calls Bedrock "
             "Claude for root cause, evidence, and remediation steps. "
+            "Takes several minutes; when the client sends a progress token it "
+            "streams progress notifications: the step it is on, what it found so "
+            "far, and why a step is taking longer than planned. "
             "Example: 'ECS service payment-api has 5xx errors since 14:30 UTC'"
         ),
         "inputSchema": _schema(
@@ -215,8 +218,9 @@ _TOOLS = [
 ]
 
 
-def _dispatch(tool_name: str, args: dict) -> str:
-    """Route a tool call to the appropriate handler."""
+def _dispatch(tool_name: str, args: dict, progress=None) -> str:
+    """Route a tool call to the appropriate handler. `progress` (a
+    cloudctl.ai.progress.Progress) gets the live status of a diagnosis."""
     # ── Debug ──
     if tool_name == "cloudctl_debug_incident":
         # Route IDE/MCP diagnosis through the SAME VERDICT+PRISM graph the CLI
@@ -228,6 +232,7 @@ def _dispatch(tool_name: str, args: dict) -> str:
             profile=args.get("aws_profile") or None,
             region=args.get("region", "us-east-1"),
             minutes=int(args.get("minutes", 60)),
+            progress=progress,
         )
         return raw
     if tool_name == "cloudctl_get_service_config":
@@ -325,14 +330,67 @@ def _dispatch(tool_name: str, args: dict) -> str:
     return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
 
-def _run_tool(name: str, arguments: dict | None) -> str:
+def _run_tool(name: str, arguments: dict | None, progress=None) -> str:
     """Dispatch one tool call; never leak exception text (it can carry ARNs,
     account IDs or credentials)."""
     try:
+        if progress is not None:
+            return _dispatch(name, arguments or {}, progress)
         return _dispatch(name, arguments or {})
     except Exception as e:  # noqa: BLE001
         log.error("Tool %s failed: %s", name, type(e).__name__)
         return json.dumps({"error": "Tool execution failed"})
+
+
+# Tools that run long enough to need live progress (a diagnosis takes minutes).
+_PROGRESS_TOOLS = frozenset({"cloudctl_debug_incident"})
+
+
+def _sends_over_mcp(ev) -> bool:
+    """Which progress events go to the client as notifications: milestones,
+    slow notices and heartbeats; every cloud read only in verbose mode."""
+    import os  # noqa: PLC0415
+    from cloudctl.ai import progress as P  # noqa: PLC0415
+    if ev.kind in (P.CHECK, P.CHECK_DONE):
+        return os.environ.get("CLOUDCTL_PROGRESS", "").strip().lower() == "verbose"
+    return True
+
+
+async def _call_with_progress(name: str, arguments: dict | None, report) -> str:
+    """Run a long tool off the event loop and stream its progress to the
+    client: `report(progress, total, message)` is the SDK's progress sender
+    (a no-op when the client sent no progress token). progress is seconds
+    since the run started and total the run's hard time limit, so a client
+    can draw a bar; message is the plain line a person reads."""
+    from cloudctl.ai.progress import Progress  # noqa: PLC0415
+    loop = asyncio.get_running_loop()
+    prog = Progress()
+    last = [0.0]
+
+    def _swallow(fut) -> None:
+        try:
+            fut.exception()
+        except BaseException:  # noqa: BLE001
+            pass
+
+    def sink(ev) -> None:
+        if report is None or not _sends_over_mcp(ev):
+            return
+        p = max(last[0] + 0.001, round(ev.t, 3))     # must increase every time
+        last[0] = p
+        total = round(prog.limit_at - prog.t0, 1) if prog.limit_at else None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(report(p, total, ev.message), loop)
+            fut.add_done_callback(_swallow)
+        except RuntimeError:                          # loop closed
+            pass
+
+    prog.add_sink(sink)
+    prog.start_watchdog()
+    try:
+        return await asyncio.to_thread(_run_tool, name, arguments, prog)
+    finally:
+        prog.stop_watchdog()
 
 
 def build_server():
@@ -357,7 +415,23 @@ def build_server():
 
         @server.call_tool()
         async def call_tool(name: str, arguments: dict) -> list:
-            return [types.TextContent(type="text", text=_run_tool(name, arguments))]
+            if name in _PROGRESS_TOOLS:
+                report = None
+                try:
+                    rc = server.request_context
+                    token = getattr(rc.meta, "progressToken", None) if rc.meta else None
+                    if token is not None:
+                        async def report(p, total, message, _s=rc.session, _t=token):
+                            try:
+                                await _s.send_progress_notification(_t, p, total, message=message)
+                            except TypeError:       # an SDK without message support
+                                await _s.send_progress_notification(_t, p, total)
+                except Exception:  # noqa: BLE001 — no request context: no progress
+                    report = None
+                text = await _call_with_progress(name, arguments, report)
+            else:
+                text = _run_tool(name, arguments)
+            return [types.TextContent(type="text", text=text)]
 
         return server
 
@@ -365,7 +439,12 @@ def build_server():
         return types.ListToolsResult(tools=_tools())
 
     async def on_call_tool(ctx, params):
-        text = _run_tool(params.name, params.arguments)
+        if params.name in _PROGRESS_TOOLS:
+            session = getattr(ctx, "session", None)
+            report = getattr(session, "report_progress", None)
+            text = await _call_with_progress(params.name, params.arguments, report)
+        else:
+            text = _run_tool(params.name, params.arguments)
         is_error = text.startswith('{"error"')
         return types.CallToolResult(content=[types.TextContent(type="text", text=text)],
                                     isError=is_error)
