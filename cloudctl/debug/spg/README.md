@@ -63,3 +63,13 @@ source diff against the last deployed revision instead.
 
 See `e2e/evalset/SPG_RESULTS.md`, `SPG_PARITY.md` and `SPG_PREDEPLOY.md`,
 including what each number does not show.
+
+## Confidence: when the proof settles a contest
+
+`confidence.py` runs after the engine in `cctl debug`. When a proven change
+is the change the root cause names (same resource, the bad value the root
+cause cites, and the old value or the setting's name), it gives back the
+steps the investigator's contest rules took off ("two hypotheses retain
+support", "winning hypothesis has no confirmed prediction"). It never undoes
+a falsification doubt, a refuted prediction, or the penalty for claims that
+could not be traced to fetched data. What it did is in `spg_confidence`.

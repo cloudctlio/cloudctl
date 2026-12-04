@@ -2787,6 +2787,38 @@ _SYNTHESIZE_PROMPT = (_SYNTH_A + _INFERRED_INTERACTION_RULE + _SYNTH_B  # nosec 
 _TRACE_STRUCT = set(".:/_-")
 
 
+_TIME_RE = re.compile(
+    r"(?:(\d{4}-\d{2}-\d{2})[ t])?(?<![\d:])(\d{2}:\d{2}:\d{2})(?:\.\d+)?(z|[+-]00:?00)?(?![\d:])",
+    re.IGNORECASE)
+
+
+def _norm_times(text: str) -> str:
+    """Write every clock time one way, so a fact is found whatever format the
+    tool wrote it in: "2026-12-03 19:14:39+00:00", "2026-12-03T19:14:39.123Z"
+    and "19:14:39Z" all become "...19:14:39z". Only UTC forms are folded; a
+    time with another offset is left as it is (it is a different clock)."""
+    def _one(m: re.Match) -> str:
+        date, clock, zone = m.group(1), m.group(2), m.group(3)
+        out = (f"{date}t" if date else "") + clock
+        return out + "z" if zone else out
+    return _TIME_RE.sub(_one, (text or "").lower())
+
+
+_QUOTE_RE = re.compile(r"[\'\"\u2018\u2019\u201c\u201d]([^\'\"\u2018\u2019\u201c\u201d]{12,200})[\'\"\u2018\u2019\u201c\u201d]")
+
+
+def _quoted_literals(text: str) -> list[str]:
+    """Text a claim puts in quotes ('Worker tasks: no inbound, HTTPS out to AWS
+    APIs'), lowercased with spaces collapsed. A quote is the most checkable
+    fact a claim can carry: it is either in the fetched data or it is not."""
+    out = []
+    for q in _QUOTE_RE.findall(text or ""):
+        q = re.sub(r"\s+", " ", q).strip().lower()
+        if len(q) >= 12 and " " in q:
+            out.append(q)
+    return out
+
+
 def _distinctive_tokens(text: str) -> list[str]:
     """Extract the DISTINCTIVE fact tokens from text — those carrying a digit
     or a structural char (identifiers, ARNs, values, error codes). Purely
@@ -2809,11 +2841,12 @@ def _observed_is_traceable(observed: str, corpus: str) -> tuple[bool, str]:
     corpus and ignore plain words; requiring half of ALL words to match (the old
     rule) wrongly downgraded legitimate observations whose facts were real but
     surrounded by prose. Returns (traceable, downgrade_reason)."""
-    distinctive = _distinctive_tokens(observed)
+    distinctive = _distinctive_tokens(_norm_times(observed))
     if not distinctive:
         # No specific fact was cited — nothing fabricatable to verify; do not
         # penalise a legitimately prose-phrased observation on this check.
         return True, ""
+    corpus = _norm_times(corpus)
     matched = sum(1 for t in distinctive if t in corpus)
     if matched * 2 < len(distinctive):
         return False, ("observed facts not traceable to fetched data "
@@ -2827,7 +2860,8 @@ def _has_traceable_fact(text: str, corpus: str) -> bool:
     traces to the corpus. Unlike _observed_is_traceable (which passes pure prose
     to avoid downgrading legitimate prose observations), this REQUIRES a verified
     specific — used to gate manufacturing a CONFIRMED verdict out of prose."""
-    return any(t in corpus for t in _distinctive_tokens(text))
+    corpus = _norm_times(corpus)
+    return any(t in corpus for t in _distinctive_tokens(_norm_times(text)))
 
 
 # ── Provenance trail (deterministic claim → source grounding) ─────────────────
@@ -2903,9 +2937,11 @@ def _build_report_provenance(
     entries: dict[str, str] = {}
     for k, v in (all_fetched or {}).items():
         try:
-            entries[str(k)] = json.dumps(v, default=str).lower()
+            entries[str(k)] = _norm_times(json.dumps(v, default=str).lower())
         except Exception:  # noqa: BLE001
-            entries[str(k)] = str(v).lower()
+            entries[str(k)] = _norm_times(str(v).lower())
+    # The same entries with JSON escaping and spacing undone, for quotes.
+    plain = {k: re.sub(r"\s+", " ", t.replace('\\"', '"')) for k, t in entries.items()}
 
     provenance: list[dict] = []
     unsourced: list[str] = []
@@ -2913,12 +2949,14 @@ def _build_report_provenance(
         return provenance, unsourced
 
     for claim in _split_claims(report):
-        toks = _salient_tokens(claim)
-        if not toks:
+        toks = _salient_tokens(_norm_times(claim))
+        quotes = _quoted_literals(claim)
+        if not toks and not quotes:
             continue  # pure prose — nothing verifiable either way
         scored: list[tuple[int, str, list[str]]] = []
         for key, text in entries.items():
             matched = [t for t in toks if t in text]
+            matched += [q for q in quotes if q in plain[key]]
             if matched:
                 scored.append((len(matched), key, matched))
         if not scored:
@@ -2931,7 +2969,8 @@ def _build_report_provenance(
         provenance.append({
             "claim": claim,
             "evidence_keys": [k for _, k, _ in top],
-            "quote": _quote_from(entries[best_key], best_matched[0]),
+            "quote": (_quote_from(entries[best_key], best_matched[0])
+                      or _quote_from(plain[best_key], best_matched[0])),
         })
     return provenance, unsourced
 
@@ -3160,7 +3199,14 @@ def _calibrate_confidence(all_branch_results: list[dict],
     # arbitration branch was run to resolve the contradiction: it produced a
     # ruling, so defer to the chosen winner rather than permanently capping every
     # resolved contest at MEDIUM.
-    if not arbitrated and (len(confirmed) >= 2 or (not confirmed and len(evidenced) >= 2)):
+    #
+    # A branch that REFUTED its own predictions ruled its hypothesis out: it
+    # gathered evidence, but that evidence speaks against it, so it is not a
+    # rival that "retains support". Counting it made every run whose losing
+    # branches did their job (looked, found the prediction absent) read as an
+    # unresolved contest. Only branches with no refuted prediction contest.
+    contenders = [br for br in evidenced if _pred_stats(br)[1] == 0]
+    if not arbitrated and (len(confirmed) >= 2 or (not confirmed and len(contenders) >= 2)):
         return ("MEDIUM" if _order.get(agent_conf, 0) > 1 else agent_conf,
                 "two hypotheses retain substantial/verified support — unresolved")
 
@@ -3563,9 +3609,17 @@ def synthesize_node(state: GraphState) -> dict:
         chosen_root_cause=result.get("root_cause", ""),
         arbitrated=bool(arbitration_note),
     )
+    _agent_conf = result.get("confidence", "LOW")
     result["confidence"] = _conf
     if _cal_note:
         result["confidence_calibration"] = _cal_note
+        _o = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+        _lowered = _o.get(_agent_conf, 0) - _o.get(_conf, 0)
+        if _lowered > 0:
+            # How many steps the contest rule took off, so independent proof
+            # that settles the contest later (the change the root cause names,
+            # proven in the IaC history) can give exactly those steps back.
+            result["confidence_calibration_steps"] = _lowered
 
     # Provenance trail: deterministically map every reported claim to the
     # fetched-corpus entries that actually contain its facts. (Rebuilt once more

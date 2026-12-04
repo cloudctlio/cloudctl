@@ -6,6 +6,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from cloudctl.timeutil import install_utc_timestamps, utc_z
+
+install_utc_timestamps()
+
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -145,7 +149,7 @@ class DebugFetcher:
             )
             events = [
                 {
-                    "time":   dp["Timestamp"].strftime(_TS_FMT),
+                    "time":   utc_z(dp["Timestamp"]),
                     "source": f"CloudWatch/{namespace}/{metric_name}",
                     "event":  f"avg={dp.get('Average', '—'):.1f} max={dp.get('Maximum', '—'):.1f}",
                     "value":  dp.get("Average", 0),
@@ -313,7 +317,7 @@ class DebugFetcher:
             events = []
             for e in raw[:max_events]:
                 events.append({
-                    "time":       e["EventTime"].strftime(_TS_FMT),
+                    "time":       utc_z(e["EventTime"]),
                     "source":     "CloudTrail",
                     "event":      e.get("EventName", ""),
                     "principal":  e.get("Username", ""),
@@ -357,7 +361,7 @@ class DebugFetcher:
                     val = dp.get("Sum", dp.get("Average", 0))
                     if val and val > 0:
                         results.append({
-                            "time":   dp["Timestamp"].strftime(_TS_FMT),
+                            "time":   utc_z(dp["Timestamp"]),
                             "source": f"ALB/{metric}",
                             "event":  f"{metric}={val:.1f}",
                             "metric": metric,
@@ -384,7 +388,7 @@ class DebugFetcher:
             svc  = resp.get("services", [{}])[0]
             events = [
                 {
-                    "time":   e["createdAt"].strftime(_TS_FMT),
+                    "time":   utc_z(e["createdAt"]),
                     "source": f"ECS/{cluster}/{service}",
                     "event":  e.get("message", ""),
                 }
@@ -419,7 +423,7 @@ class DebugFetcher:
             resp = rds.describe_events(**kwargs)
             events = [
                 {
-                    "time":   e["Date"].strftime(_TS_FMT),
+                    "time":   utc_z(e["Date"]),
                     "source": f"RDS/{e.get('SourceIdentifier', '')}",
                     "event":  e.get("Message", ""),
                 }
@@ -456,7 +460,7 @@ class DebugFetcher:
                     )
                     for ex in execs.get("pipelineExecutionSummaries", []):
                         events.append({
-                            "time":   ex["startTime"].strftime(_TS_FMT),
+                            "time":   utc_z(ex["startTime"]),
                             "source": f"CodePipeline/{name}",
                             "event":  (
                                 f"status={ex.get('status', '?')} "
@@ -923,7 +927,7 @@ class DebugFetcher:
             events = []
             for t in tasks:
                 stopped_at = t.get("stoppedAt")
-                ts = stopped_at.strftime(_TS_FMT) if stopped_at else "—"
+                ts = utc_z(stopped_at) if stopped_at else "—"
                 for container in t.get("containers", []):
                     reason = container.get("reason", t.get("stoppedReason", "—"))
                     events.append({
@@ -1096,7 +1100,7 @@ class DebugFetcher:
                     execs = cp.list_pipeline_executions(pipelineName=name, maxResults=5)
                     for ex in execs.get("pipelineExecutionSummaries", []):
                         events.append({
-                            "time":   ex["startTime"].strftime(_TS_FMT),
+                            "time":   utc_z(ex["startTime"]),
                             "source": f"CodePipeline/{name}",
                             "event":  f"status={ex.get('status')} trigger={ex.get('trigger', {}).get('triggerType', '?')}",
                             "status": ex.get("status", ""),
@@ -4345,7 +4349,7 @@ class DebugFetcher:
                     or uid.get("arn", "").split("/")[-1]
                 )
                 return {
-                    "time":          str(e.get("EventTime", "")),
+                    "time":          utc_z(e.get("EventTime", "")),
                     "event_name":    e.get("EventName", ""),
                     "actor":         actor,
                     "resources":     [r.get("ResourceName", "") for r in e.get("Resources", [])],

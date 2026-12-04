@@ -93,6 +93,10 @@ def _tool_boto_config():
 
 import boto3 as _boto3  # noqa: E402
 
+from cloudctl.timeutil import install_utc_timestamps, utc_z  # noqa: E402
+
+install_utc_timestamps()
+
 
 class _BoundedSession(_boto3.Session):
     """boto3 Session whose every client carries bounded timeouts + capped
@@ -124,7 +128,8 @@ def _make_session(profile: str | None, region: str):
 def _serialise(obj) -> object:
     import datetime
     if isinstance(obj, datetime.datetime):
-        return obj.isoformat()
+        from cloudctl.timeutil import utc_z  # noqa: PLC0415
+        return utc_z(obj)
     if isinstance(obj, bytes):
         # botocore returns some fields (e.g. WAF search_string) as raw bytes.
         # json.dumps can't serialise bytes and would crash the whole tool call,
@@ -406,7 +411,7 @@ def query_metrics(
             # moved, yet the temporal rules downstream need onset. Bounded size.
             step = max(1, len(pts) // 24)
             series = [
-                {"t": p["Timestamp"].isoformat(), "v": _v(p)}
+                {"t": utc_z(p["Timestamp"]), "v": _v(p)}
                 for p in pts[::step]
             ][:24]
             return {
@@ -418,8 +423,8 @@ def query_metrics(
                 "min":        min(values),
                 "max":        max(values),
                 "avg":        sum(values) / len(values),
-                "first_time": pts[0]["Timestamp"].isoformat(),
-                "last_time":  pts[-1]["Timestamp"].isoformat(),
+                "first_time": utc_z(pts[0]["Timestamp"]),
+                "last_time":  utc_z(pts[-1]["Timestamp"]),
                 "series":     series,
             }
 
@@ -1417,7 +1422,7 @@ def get_deployment_info(
                 )
                 evt_time = ev.get("EventTime")
                 last_changed_at = (
-                    evt_time.isoformat() if hasattr(evt_time, "isoformat") else str(evt_time)
+                    utc_z(evt_time)
                 )
                 last_event_name = ev.get("EventName", "")
                 break
@@ -1819,7 +1824,7 @@ def aws_read(
     if isinstance(resp, dict):
         resp.pop("ResponseMetadata", None)
     try:
-        data = json.loads(json.dumps(resp, default=str))
+        data = json.loads(json.dumps(resp, default=_serialise))
         if isinstance(data, dict):
             data = sanitise_fetched_data(data)
     except Exception:  # noqa: BLE001

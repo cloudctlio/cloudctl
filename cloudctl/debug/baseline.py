@@ -34,6 +34,8 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
+from cloudctl.timeutil import utc_z
+
 log = logging.getLogger("cloudctl.baseline")
 
 # ── Pure structural differ ────────────────────────────────────────────────────
@@ -307,7 +309,7 @@ def _cloudtrail_reconstruction(session, resource_name: str, minutes: int) -> dic
         uid = detail.get("userIdentity", {})
         changes.append({
             "event_name": name,
-            "at": str(e.get("EventTime", "")),
+            "at": utc_z(e.get("EventTime", "")),
             "actor": (uid.get("userName")
                       or uid.get("sessionContext", {})
                          .get("sessionIssuer", {}).get("userName", "")

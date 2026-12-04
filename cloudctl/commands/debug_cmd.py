@@ -699,6 +699,13 @@ def debug_issue(
             spg, spg_fix = _spg_pass(d, iac_root, issue, deadline=_deadline)
             if spg is not None:
                 d["spg"] = spg
+                # When the engine proved the very change the root cause names,
+                # that settles a contest the investigation left open.
+                try:
+                    from cloudctl.debug.spg.confidence import apply as _spg_conf  # noqa: PLC0415
+                    _spg_conf(d, spg)
+                except Exception:  # noqa: BLE001
+                    pass
             if _os_pick.environ.get("CLOUDCTL_SPG_PICK", "1") == "0":
                 spg_fix = None
             compare = _os_pick.environ.get("CLOUDCTL_SPG_COMPARE", "") == "1"
