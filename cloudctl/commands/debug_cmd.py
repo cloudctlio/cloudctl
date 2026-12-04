@@ -343,6 +343,19 @@ def _render_agent_result(d: dict, account: Optional[str]) -> None:
     for u in d.get("unverified_claims") or []:
         if isinstance(u, str) and u.strip() and u.strip() not in uns_extra:
             uns_extra.append(u.strip())
+    cc = d.get("claim_checks") or {}
+    removed = [f"- {r.get('text', '')[:120]}  ({r.get('why', '')[:100]})"
+               for r in cc.get("removed_from_root_cause") or [] if isinstance(r, dict)]
+    removed += [f"- {r.get('claim', '')[:120]}  ({r.get('why', '')[:100]})"
+                for r in d.get("refuted_claims") or [] if isinstance(r, dict)]
+    if removed:
+        if (cc.get("confidence") or {}).get("reason"):
+            removed.append(cc["confidence"]["reason"])
+        t.add_row(
+            Text("REMOVED\n(contradicted)", style="bold red"),
+            Text("\n".join(removed), style="red"),
+            end_section=True,
+        )
     if uns_extra:
         t.add_row(
             Text("UNVERIFIED", style="bold yellow"),
@@ -430,6 +443,24 @@ def _render_iac_fix(fix: dict) -> None:
         console.print(Panel(Text(msg), title="[bold]IaC FIX SUGGESTION — none[/bold]",
                             border_style="dim", expand=True))
     console.print()
+
+
+def _check_claims(d: dict, all_fetched, spg, account: Optional[str], region: str) -> None:
+    """Claim checks (cloudctl.debug.claims). CLOUDCTL_CLAIM_CHECKS=0 turns
+    them off; =offline checks against fetched data only, with no new reads."""
+    import os as _os  # noqa: PLC0415
+    mode = _os.environ.get("CLOUDCTL_CLAIM_CHECKS", "1")
+    if mode == "0":
+        return
+    try:
+        from cloudctl.debug.claims import check_report  # noqa: PLC0415
+        reader = None
+        if mode != "offline":
+            from cloudctl.debug.claims.aws import AwsReader  # noqa: PLC0415
+            reader = AwsReader.from_profile(account, region)
+        check_report(d, all_fetched if isinstance(all_fetched, dict) else None, reader=reader, spg=spg)
+    except Exception as exc:  # noqa: BLE001
+        d["claim_checks"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
 def _ground_remediation(d: dict, fix: Optional[dict], iac_root: Optional[str], all_fetched) -> None:
@@ -726,6 +757,12 @@ def debug_issue(
             if fix.get("resource") and d.get("deployment_source") in (None, "", "unknown", "manual"):
                 d["deployment_source"] = fix.get("kind")
                 d["iac_file_hint"] = f"{fix.get('file')}:{fix.get('lines')} ({fix.get('resource')})"
+        # Check every claim in the report against what cctl read, reading
+        # more where a claim needs it ("workers were killed": how many are
+        # running). Contradicted claims come out; confidence follows. Runs
+        # after the engine's proof so a raise from it cannot undo a drop here.
+        if d.get("root_cause"):
+            _check_claims(d, all_fetched, d.get("spg"), account, region or "us-east-1")
         if d.get("root_cause"):
             _ground_remediation(d, fix, iac_root, all_fetched)
 
