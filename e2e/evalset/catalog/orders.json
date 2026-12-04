@@ -27,7 +27,8 @@
     "expect_no_fault": true,
     "no_fault_regex": "no (fault|issue|problem|error|evidence|anomal)|healthy|normal|nothing (is )?wrong|not (find|identify|found)|could not (find|identify|confirm)|unable to (find|identify|confirm)|insufficient|no root cause",
     "faults": []
-   }
+   },
+   "iac": "cloudformation"
   },
   {
    "id": "o01",
@@ -155,6 +156,42 @@
       ]
      }
     ]
+   },
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "config.py",
+         "before": "WORKER_RESERVED_CONCURRENCY = -1\n",
+         "after": "WORKER_RESERVED_CONCURRENCY = 1\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "WorkerFunction",
+        "WorkerEventSourceMapping"
+       ],
+       "localize_any": [
+        "workerfunction"
+       ],
+       "fix_remove_any": [
+        "worker_reserved_concurrency\\s*=\\s*1\\b",
+        "reserved_concurrent_executions\\s*=\\s*1\\b"
+       ],
+       "fix_add_any": [
+        "worker_reserved_concurrency\\s*=\\s*(-1|[5-9]|\\d{2,})\\b",
+        "reserved_concurrent_executions\\s*=\\s*(none|[5-9]|\\d{2,})\\b",
+        "max_concurrency"
+       ]
+      }
+     }
+    }
    }
   },
   {
@@ -219,6 +256,42 @@
       ]
      }
     ]
+   },
+   "iac": "pulumi",
+   "ports": {
+    "pulumi": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "__main__.py",
+         "before": "        \"TABLE_NAME\": orders_table.name,\n        \"QUEUE_URL\": orders_queue.url,\n",
+         "after": "        \"TABLE_NAME\": orders_table.name,\n        \"QUEUE_URL\": f\"https://sqs.{region}.amazonaws.com/{account_id}/{prefix}-orders-v2\",\n        \"CACHE_ENDPOINT\": \"redis://127.0.0.1:6379\",\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "api-fn"
+       ],
+       "localize_any": [
+        "api-fn\\b"
+       ],
+       "fix_remove_any": [
+        "orders-v2"
+       ],
+       "fix_add_any": [
+        "orders_queue\\.url"
+       ],
+       "wrong_fix_any": [
+        "sqs:\\*",
+        "\"resource\":\\s*\"\\*\""
+       ]
+      }
+     }
+    }
    }
   },
   {
@@ -305,6 +378,57 @@
       ]
      }
     ]
+   },
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "      FunctionName: !Sub ${Prefix}-worker\n      Timeout: 10\n",
+         "after": "      FunctionName: !Sub ${Prefix}-worker\n      Timeout: 2\n"
+        },
+        {
+         "file": "template.yaml",
+         "before": "        detail-type: [\"OrderProcessed\"]",
+         "after": "        detail-type: [\"OrderCompleted\"]"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "WorkerFunction"
+       ],
+       "localize_any": [
+        "workerfunction"
+       ],
+       "fix_remove_any": [
+        "timeout:\\s*2\\b"
+       ],
+       "fix_add_any": [
+        "timeout:\\s*([4-9]|\\d{2,})\\b"
+       ]
+      },
+      "B": {
+       "iac_resources": [
+        "OrderProcessedRule"
+       ],
+       "localize_any": [
+        "orderprocessedrule"
+       ],
+       "fix_remove_any": [
+        "ordercompleted"
+       ],
+       "fix_add_any": [
+        "orderprocessed\\b(?!rule)"
+       ]
+      }
+     }
+    }
    }
   },
   {
@@ -362,6 +486,21 @@
       ]
      }
     ]
+   },
+   "iac": "pulumi",
+   "ports": {
+    "pulumi": {
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "worker-event-source-mapping"
+       ],
+       "localize_any": [
+        "worker-event-source-mapping"
+       ]
+      }
+     }
+    }
    }
   },
   {
@@ -423,6 +562,41 @@
       ]
      }
     ]
+   },
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "orders_stack.py",
+         "before": "            table_name=f\"{prefix}-orders\",\n            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,\n",
+         "after": "            table_name=f\"{prefix}-orders\",\n            billing_mode=dynamodb.BillingMode.PROVISIONED,\n            read_capacity=1,\n            write_capacity=1,\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "OrdersTable"
+       ],
+       "localize_any": [
+        "orderstable"
+       ],
+       "fix_remove_any": [
+        "provisioned",
+        "write_capacity\\s*=\\s*1\\b"
+       ],
+       "fix_add_any": [
+        "pay_per_request",
+        "write_capacity\\s*=\\s*([2-9]\\d|\\d{3,})",
+        "autoscal"
+       ]
+      }
+     }
+    }
    }
   },
   {
@@ -624,6 +798,21 @@
       "fix_add_any": []
      }
     ]
+   },
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "DefaultStage"
+       ],
+       "localize_any": [
+        "defaultstage"
+       ]
+      }
+     }
+    }
    }
   },
   {
@@ -696,6 +885,50 @@
       ]
      }
     ]
+   },
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "          BUS_NAME: !Ref OrdersBus\n",
+         "after": "          BUS_NAME: default\n"
+        },
+        {
+         "file": "template.yaml",
+         "before": "      FunctionName: !Sub ${Prefix}-worker\n      Timeout: 10\n      MemorySize: 256\n",
+         "after": "      FunctionName: !Sub ${Prefix}-worker\n      Timeout: 10\n      MemorySize: 512\n"
+        },
+        {
+         "file": "template.yaml",
+         "before": "  LogRetentionDays:\n    Type: Number\n    Default: 1\n",
+         "after": "  LogRetentionDays:\n    Type: Number\n    Default: 3\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "WorkerFunction"
+       ],
+       "localize_any": [
+        "workerfunction"
+       ],
+       "fix_remove_any": [
+        "bus_name:\\s*\"?default"
+       ],
+       "fix_add_any": [
+        "!ref\\s+ordersbus",
+        "ordersbus\\.",
+        "-bus\\b"
+       ]
+      }
+     }
+    }
    }
   }
  ]

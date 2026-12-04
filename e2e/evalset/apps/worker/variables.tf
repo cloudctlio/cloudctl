@@ -15,7 +15,7 @@ variable "worker_count" {
   type        = number
   # 4, not 2: each job makes three AWS CLI calls on a 0.25 vCPU task, and two tasks
   # left no headroom over the test load (first live w02 baseline: 12 of 34 jobs done).
-  default     = 4
+  default = 4
 }
 
 variable "log_retention_days" {

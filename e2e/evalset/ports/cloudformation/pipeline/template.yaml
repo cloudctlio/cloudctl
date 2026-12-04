@@ -1,0 +1,456 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Pipeline app (cctl eval set): an upload under incoming/ in S3 -> EventBridge -> Step Functions
+  (validate Lambda -> enrich Lambda -> save to DynamoDB -> SNS). Same resources and names as
+  e2e/evalset/apps/pipeline (Terraform).
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: cctl-ev-pipeline
+    Description: Name prefix for every resource.
+  LogRetentionDays:
+    Type: Number
+    Default: 1
+    Description: CloudWatch Logs retention for the pipeline log groups.
+
+Resources:
+  # ── Storage ───────────────────────────────────────────────────────────────
+  # EventBridge notifications on: S3 sends Object Created to the default bus.
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${Prefix}-uploads-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  ResultsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Prefix}-results
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: file_key
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: file_key
+          AttributeType: S
+
+  CatalogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Prefix}-catalog
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: sku
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: sku
+          AttributeType: S
+
+  MaxRecordsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${Prefix}/max-records
+      Type: String
+      Value: "100"
+
+  DoneTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${Prefix}-done
+
+  # CloudFormation has no DynamoDB item resource, so a small custom resource puts the
+  # catalog prices in (Terraform: aws_dynamodb_table_item.catalog).
+  CatalogSeedLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-seed
+      RetentionInDays: !Ref LogRetentionDays
+
+  CatalogSeedRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-seed-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: lambda.amazonaws.com }
+      Policies:
+        - PolicyName: !Sub ${Prefix}-seed-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt CatalogSeedLogGroup.Arn
+              - Sid: SeedCatalog
+                Effect: Allow
+                Action: [dynamodb:PutItem]
+                Resource: !GetAtt CatalogTable.Arn
+
+  CatalogSeedFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: CatalogSeedLogGroup
+    Properties:
+      FunctionName: !Sub ${Prefix}-seed
+      Role: !GetAtt CatalogSeedRole.Arn
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import cfnresponse
+
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      p = event["ResourceProperties"]
+                      table = boto3.resource("dynamodb").Table(p["TableName"])
+                      for sku, price in json.loads(p["Items"]).items():
+                          table.put_item(Item={"sku": sku, "price": int(price)})
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, "catalog-seed")
+              except Exception as exc:  # report the failure instead of hanging the stack
+                  print(f"seed failed: {exc}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, "catalog-seed")
+
+  CatalogSeed:
+    Type: Custom::CatalogSeed
+    Properties:
+      ServiceToken: !GetAtt CatalogSeedFunction.Arn
+      TableName: !Ref CatalogTable
+      Items: '{"sku-1": 5, "sku-2": 12, "sku-3": 30, "sku-4": 7, "sku-5": 99}'
+
+  # ── IAM ───────────────────────────────────────────────────────────────────
+  ValidateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-validate-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: lambda.amazonaws.com }
+
+  ValidatePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-validate-policy
+      Roles: [!Ref ValidateRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !GetAtt ValidateLogGroup.Arn
+          - Sid: ReadUploads
+            Effect: Allow
+            Action: [s3:GetObject]
+            Resource: !Sub ${UploadsBucket.Arn}/incoming/*
+          - Sid: ReadLimit
+            Effect: Allow
+            Action: [ssm:GetParameter]
+            Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Prefix}/*
+
+  EnrichRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-enrich-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: lambda.amazonaws.com }
+
+  EnrichPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-enrich-policy
+      Roles: [!Ref EnrichRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !GetAtt EnrichLogGroup.Arn
+          - Sid: ReadCatalog
+            Effect: Allow
+            Action: [dynamodb:GetItem]
+            Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${Prefix}-catalog*
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-pipeline-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: states.amazonaws.com }
+
+  PipelinePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-pipeline-policy
+      Roles: [!Ref PipelineRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: RunSteps
+            Effect: Allow
+            Action: [lambda:InvokeFunction]
+            Resource: [!GetAtt ValidateFunction.Arn, !GetAtt EnrichFunction.Arn]
+          - Sid: SaveResults
+            Effect: Allow
+            Action: [dynamodb:PutItem]
+            Resource: !GetAtt ResultsTable.Arn
+          - Sid: Notify
+            Effect: Allow
+            Action: [sns:Publish]
+            Resource: !Ref DoneTopic
+          - Sid: ErrorLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogDelivery
+              - logs:GetLogDelivery
+              - logs:UpdateLogDelivery
+              - logs:DeleteLogDelivery
+              - logs:ListLogDeliveries
+              - logs:PutResourcePolicy
+              - logs:DescribeResourcePolicies
+              - logs:DescribeLogGroups
+            Resource: "*"
+
+  EventsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-events-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: events.amazonaws.com }
+
+  EventsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-events-policy
+      Roles: [!Ref EventsRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: StartPipeline
+            Effect: Allow
+            Action: [states:StartExecution]
+            Resource: !Ref PipelineStateMachine
+
+  # ── Lambda ────────────────────────────────────────────────────────────────
+  ValidateLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-validate
+      RetentionInDays: !Ref LogRetentionDays
+
+  EnrichLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-enrich
+      RetentionInDays: !Ref LogRetentionDays
+
+  ValidateFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [ValidateLogGroup, ValidatePolicy]
+    Properties:
+      FunctionName: !Sub ${Prefix}-validate
+      Role: !GetAtt ValidateRole.Arn
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          MAX_RECORDS_PARAM: !Ref MaxRecordsParameter
+      Code:
+        ZipFile: |
+          # @inline src/validate.py
+
+  EnrichFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [EnrichLogGroup, EnrichPolicy]
+    Properties:
+      FunctionName: !Sub ${Prefix}-enrich
+      Role: !GetAtt EnrichRole.Arn
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          CATALOG_TABLE: !Ref CatalogTable
+          PER_RECORD_MS: "100"
+      Code:
+        ZipFile: |
+          # @inline src/enrich.py
+
+  # ── Pipeline ──────────────────────────────────────────────────────────────
+  PipelineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/${Prefix}-pipeline
+      RetentionInDays: !Ref LogRetentionDays
+
+  PipelineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    DependsOn: PipelinePolicy
+    Properties:
+      StateMachineName: !Sub ${Prefix}-pipeline
+      RoleArn: !GetAtt PipelineRole.Arn
+      LoggingConfiguration:
+        Level: ERROR
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt PipelineLogGroup.Arn
+      DefinitionSubstitutions:
+        ValidateArn: !GetAtt ValidateFunction.Arn
+        EnrichArn: !GetAtt EnrichFunction.Arn
+        ResultsTable: !Ref ResultsTable
+        DoneTopic: !Ref DoneTopic
+      Definition:
+        Comment: Price an uploaded order file
+        StartAt: Validate
+        States:
+          Validate:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: { FunctionName: "${ValidateArn}", Payload.$: "$" }
+            OutputPath: $.Payload
+            Retry:
+              - ErrorEquals: [Lambda.TooManyRequestsException, Lambda.ServiceException]
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Catch:
+              - { ErrorEquals: [States.ALL], ResultPath: $.error, Next: MarkFailed }
+            Next: Enrich
+          Enrich:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters: { FunctionName: "${EnrichArn}", Payload.$: "$" }
+            OutputPath: $.Payload
+            Retry:
+              - ErrorEquals: [Lambda.TooManyRequestsException, Lambda.ServiceException]
+                IntervalSeconds: 2
+                MaxAttempts: 2
+                BackoffRate: 2
+            Catch:
+              - { ErrorEquals: [States.ALL], ResultPath: $.error, Next: MarkFailed }
+            Next: SaveResult
+          SaveResult:
+            Type: Task
+            Resource: arn:aws:states:::dynamodb:putItem
+            Parameters:
+              TableName: "${ResultsTable}"
+              Item:
+                file_key: { S.$: $.key }
+                status: { S: DONE }
+                count: { N.$: "States.Format('{}', $.count)" }
+                total: { N.$: "States.Format('{}', $.total)" }
+            ResultPath: null
+            Catch:
+              - { ErrorEquals: [States.ALL], ResultPath: $.error, Next: MarkFailed }
+            Next: Notify
+          Notify:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Parameters:
+              TopicArn: "${DoneTopic}"
+              Message.$: "States.Format('{} priced: {} records, total {}', $.key, $.count, $.total)"
+            End: true
+          MarkFailed:
+            Type: Task
+            Resource: arn:aws:states:::dynamodb:putItem
+            Parameters:
+              TableName: "${ResultsTable}"
+              Item:
+                file_key: { S.$: $.key }
+                status: { S: FAILED }
+                error: { S.$: $.error.Error }
+            ResultPath: null
+            Next: Failed
+          Failed:
+            Type: Fail
+            Error: PipelineFailed
+            Cause: a step failed; see the results table
+
+  UploadsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${Prefix}-uploads
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket:
+            name: [!Ref UploadsBucket]
+          object:
+            key: [{ prefix: incoming/ }]
+      Targets:
+        - Id: pipeline
+          Arn: !Ref PipelineStateMachine
+          RoleArn: !GetAtt EventsRole.Arn
+          InputTransformer:
+            InputPathsMap:
+              bucket: $.detail.bucket.name
+              key: $.detail.object.key
+            InputTemplate: '{"bucket": <bucket>, "key": <key>}'
+
+  ExecutionsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-executions-failed
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref PipelineStateMachine
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  UploadsBucket:
+    Value: !Ref UploadsBucket
+  ResultsTable:
+    Value: !Ref ResultsTable
+  CatalogTable:
+    Value: !Ref CatalogTable
+  StateMachineArn:
+    Value: !Ref PipelineStateMachine
+  UploadsRule:
+    Value: !Ref UploadsRule
+  ValidateFunction:
+    Value: !Ref ValidateFunction
+  EnrichFunction:
+    Value: !Ref EnrichFunction

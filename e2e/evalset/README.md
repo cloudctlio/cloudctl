@@ -26,6 +26,44 @@ change), silent failures (nothing logs an error), and a healthy control per app.
 If tune accuracy goes up and held-out doesn't, the change was fitted to the
 scenarios. The held-out app has no network fault (it has no VPC).
 
+## Four IaC tools
+
+Each app is written four times, with the same resources and the same deployed names:
+Terraform (`apps/<app>`), CloudFormation (`ports/cloudformation/<app>/template.yaml`),
+CDK in Python (`ports/cdk/<app>`) and Pulumi in Python (`ports/pulumi/<app>`). The
+Lambda and ECS code in `apps/<app>/src` is shared; the CloudFormation template inlines
+it (`# @inline src/x.py` lines, rendered when the app is copied for a run).
+
+Each fault runs on one tool, spread so every tool gets faults on at least two apps and
+on the held-out app:
+
+| Tool | Faults |
+|---|---|
+| Terraform | o01 o07 o08 w02 w05 p03 p08 |
+| CloudFormation | o00 o04 o10 w03 w06 p02 p05 p09 |
+| CDK (Python) | o02 o06 o09 w01 w08 p00 p04 p07 |
+| Pulumi (Python) | o03 o05 w00 w04 w07 p01 p06 |
+
+A fault's catalog entry carries `"iac"` and a `"ports"` block per tool: that tool's
+edits and its ground-truth addresses and fix regexes (`WorkerFunction`, `worker-fn`,
+`grant_write_data(task_role)`). AWS actions, reverts, waits, symptoms and the root
+cause stay the same on every tool. The Terraform addresses are kept as `tf_resources`
+so the scorer still accepts the deployed names, and the scorer accepts any tool's
+address form (`WorkerFunction (AWS::Lambda::Function)`, CDK's hashed logical id, a
+Pulumi URN). `--iac <tool>` runs every fault that has a port on that tool instead.
+
+cctl gets the IaC root of whatever tool deployed the app. Its fix step
+(`cloudctl/debug/iac_fix.py`) finds the blamed resource in CloudFormation (a property,
+or a `!Sub ${Prefix}-x` pattern, or the deployed stack's resource list when
+`CLOUDCTL_CFN_STACK` is set, which the harness does), CDK and Pulumi (keyword strings
+and f-string name patterns; Pulumi's local state) as well as Terraform, and checks a
+suggested edit with cfn-lint, a CDK synth or the Pulumi program under Pulumi's mocks.
+
+Differences that remain: CloudFormation has no table-item resource, so the CFN and CDK
+pipeline ports seed the catalog table with a small custom-resource Lambda
+(`<prefix>-seed`); no fault touches it. CDK and CloudFormation deploy through a stack, so
+a failed deploy rolls back; Terraform and Pulumi leave what was created.
+
 ## How a fault is recorded (live, on a machine with AWS access)
 
 For each fault, `record`:
@@ -103,6 +141,13 @@ whatever a plan shows right after a clean deploy, which is the emulator's own
 noise). A control must change nothing. Drift that a plan can't see is a warning,
 not a failure.
 
+The emulator deploys Terraform only. For a fault on another tool it does two things:
+it builds what that tool would deploy for the healthy and the injected app (the
+template, the CDK synth, or the resources the Pulumi program registers under mocks)
+and checks the edits change the resources the ground truth names; then it runs the
+fault's Terraform twin (same names, same AWS actions) through the emulator for
+everything else. `validate` runs the first part too.
+
 It checks the **harness only**. The emulator runs no Lambda or ECS code, enforces
 no IAM and writes no CloudTrail, logs or metrics, so it sends no traffic, sees no
 symptom and never runs cctl. A pass here says the fault deploys, injects and tears
@@ -112,11 +157,15 @@ down; only a live recording says what cctl makes of it. Needs
 ## Commands
 
 ```
-python evalset.py validate               # offline: all edits apply/revert, terraform validate + fmt
+python evalset.py validate               # offline: edits apply/revert on each fault's tool, terraform
+                                         # validate + fmt, cfn-lint, CDK synth, Pulumi mocks, the
+                                         # edits land on the ground truth's resources, ports deploy
+                                         # the same names (--skip-tool cdk to leave one out)
 python evalset.py emulate                # offline: deploy/inject/teardown each fault in a local emulator
 python evalset.py preflight              # AWS identity, Lambda headroom, cctl found
 python evalset.py record --app orders    # live, about 20-30 min per fault
 python evalset.py record o06 w02         # just these
+python evalset.py record --iac terraform # every fault on Terraform (as before ports)
 python evalset.py status
 python evalset.py replay --runs 3        # offline, model cost only
 python evalset.py replay --split tune --runs 3 --jobs 2
@@ -143,6 +192,14 @@ cd e2e/evalset && python evalset.py validate && python evalset.py emulate && pyt
 python evalset.py record --app orders 2>&1 | tee -a record-orders.log
 ```
 
+The ports need, on the laptop, beyond what Terraform needs (each needs a yes before
+installing): `pip install aws-cdk-lib constructs pulumi pulumi-aws cfn-lint`, Node.js
+(aws-cdk-lib runs on it) and the Pulumi CLI (`PULUMI_BIN` if not on PATH; state stays
+in the app's own folder, no Pulumi account). `preflight` says what's missing; faults on
+a tool that isn't ready are skipped, not failed. The CDK ports are deployed with
+CloudFormation from the synthesized template, so the CDK CLI and `cdk bootstrap` are
+not needed.
+
 Run `record` in its own Git Bash window (it runs for hours). If it stops, run it
 again: finished faults are skipped. Then `teardown` to make sure nothing is left.
 
@@ -156,7 +213,9 @@ again: finished faults are skipped. Then `teardown` to make sure nothing is left
   **$55-135**. A cheaper model or provider cuts this.
 - **Time**: deploy 2-4 min, baseline 4, symptom 1-8, cctl 5-10, sweep 1-3,
   destroy 2-5: about 20-30 min per fault, so **10-15 hours** for all 30 (o08 and
-  p09 add 11 minutes each). One app at a time works.
+  p09 add 11 minutes each). One app at a time works. CloudFormation and CDK stacks
+  deploy and delete a few minutes slower than Terraform (stack waiters poll every
+  10 s, and a Lambda in a VPC takes longest to delete), so expect the high end.
 
 ## Limits
 

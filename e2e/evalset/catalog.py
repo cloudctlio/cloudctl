@@ -1,9 +1,17 @@
 """Fault catalog: load, check and apply the faults in catalog/*.json.
 
-A fault is a list of phases. Each phase applies Terraform edits (exact text
-replacements in the app's .tf files) and/or out-of-band AWS actions, or
+A fault is a list of phases. Each phase applies IaC edits (exact text
+replacements in the app's IaC files) and/or out-of-band AWS actions, or
 reverts every edit made so far. Edits are applied to a per-fault working copy
 of the app, never to the files in this repo.
+
+Every app exists in four IaC tools: Terraform (apps/<app>/) and CloudFormation,
+AWS CDK (Python) and Pulumi (Python) under ports/<tool>/<app>/. All four deploy the
+same resources under the same names. A fault's "iac" says which tool it runs on
+(default terraform). Its Terraform edits and ground truth are always there; a fault
+that runs on another tool also has "ports": {"<tool>": {"phases": [...], "ground_truth":
+{"<fault id>": {...}}}} with that tool's own edits, resource addresses and fix regexes.
+load() hands out faults already resolved to the tool they run on.
 """
 from __future__ import annotations
 
@@ -27,7 +35,13 @@ AWS_ACTIONS = {
     "worker": {"delete_route", "set_service_count"},
     "pipeline": {"disable_rule", "put_function_concurrency"},
 }
-GT_FAULT_KEYS = {"id", "root_cause_all", "localize_any", "iac_resources", "fix_remove_any", "fix_add_any", "wrong_fix_any", "fix_add_may_match_injected"}
+GT_FAULT_KEYS = {"id", "root_cause_all", "localize_any", "iac_resources", "fix_remove_any", "fix_add_any",
+                 "wrong_fix_any", "fix_add_may_match_injected", "tf_resources"}
+IAC_TOOLS = ("terraform", "cloudformation", "cdk", "pulumi")
+PORTS = HERE / "ports"
+# Per-fault keys a port may set for a ground-truth fault. localize_any is added to the
+# Terraform list (naming the deployed resource works in any tool); the rest replace it.
+PORT_GT_REPLACE = ("iac_resources", "fix_remove_any", "fix_add_any", "wrong_fix_any", "fix_add_may_match_injected")
 
 
 class CatalogError(ValueError):
@@ -38,6 +52,7 @@ class CatalogError(ValueError):
 class Fault:
     app: str
     data: dict
+    raw: dict | None = None     # the catalog entry before it was resolved to one IaC tool
 
     def __getattr__(self, k):
         try:
@@ -49,8 +64,60 @@ class Fault:
     def gt(self) -> dict:
         return self.data["ground_truth"]
 
+    @property
+    def iac(self) -> str:
+        return self.data.get("iac") or "terraform"
 
-def load(apps: list[str] | None = None, split: str | None = None, ids: list[str] | None = None) -> list[Fault]:
+
+def resolve(data: dict, iac: str | None = None) -> dict:
+    """The fault as it runs on one IaC tool (default: the tool the catalog assigns it).
+
+    Phases keep their AWS actions, reverts and waits; their edits become the tool's own.
+    Each ground-truth fault keeps its Terraform addresses as tf_resources (the scorer reads
+    the deployed names from them) and takes the tool's addresses and fix regexes."""
+    import copy  # noqa: PLC0415
+
+    tool = iac or data.get("iac") or "terraform"
+    if tool not in IAC_TOOLS:
+        raise CatalogError(f"{data.get('id')}: unknown IaC tool {tool!r}")
+    out = copy.deepcopy(data)
+    ports = out.pop("ports", {}) or {}
+    out["iac"] = tool
+    out["resolved"] = True
+    gt = out.get("ground_truth", {})
+    for gf in gt.get("faults", []):
+        gf.setdefault("tf_resources", list(gf.get("iac_resources", [])))
+    if tool == "terraform":
+        return out
+    port = ports.get(tool)
+    if port is None:
+        if any(ph.get("edits") for ph in out.get("phases", [])) or gt.get("faults"):
+            raise CatalogError(f"{data.get('id')}: no {tool} port (its edits and ground truth are Terraform only)")
+        return out
+    pphases = port.get("phases") or [{} for _ in out.get("phases", [])]
+    if len(pphases) != len(out.get("phases", [])):
+        raise CatalogError(f"{data.get('id')}: the {tool} port has {len(pphases)} phases, the fault has "
+                           f"{len(out.get('phases', []))}")
+    for ph, pp in zip(out.get("phases", []), pphases):
+        if ph.get("edits") or pp.get("edits"):
+            ph["edits"] = pp.get("edits", [])
+            if not ph["edits"]:
+                ph.pop("edits")
+    for gf in gt.get("faults", []):
+        over = (port.get("ground_truth") or {}).get(gf["id"], {})
+        for k in PORT_GT_REPLACE:
+            if k in over:
+                gf[k] = over[k]
+        gf["localize_any"] = list(gf.get("localize_any", [])) + list(over.get("localize_any", []))
+    if port.get("blamed_resource"):
+        gt["blamed_resource"] = port["blamed_resource"]
+    return out
+
+
+def load(apps: list[str] | None = None, split: str | None = None, ids: list[str] | None = None,
+         iac: str | None = None, raw: bool = False) -> list[Fault]:
+    """Faults from catalog/*.json, resolved to the IaC tool each runs on (iac= forces one
+    tool for every fault that has it; raw=True leaves them unresolved)."""
     out = []
     for path in sorted(CATALOG.glob("*.json")):
         cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -62,7 +129,7 @@ def load(apps: list[str] | None = None, split: str | None = None, ids: list[str]
                 continue
             if ids and f["id"] not in ids:
                 continue
-            out.append(Fault(app, f))
+            out.append(Fault(app, f, f) if raw else Fault(app, resolve(f, iac), f))
     return out
 
 
@@ -85,15 +152,62 @@ def normalize_eol(root: Path) -> list[str]:
     return changed
 
 
-def copy_app(app: str, dest: Path) -> Path:
-    """Copy an app's Terraform (no state, no build output) to dest, with LF line endings,
-    so what deploys is byte-for-byte the same on Windows and Linux."""
+_INLINE = re.compile(r"^([ \t]*)# @inline (src/[\w./-]+)[ \t]*$", re.M)
+
+
+def render_inline(root: Path) -> list[str]:
+    """CloudFormation ports keep Lambda code and the worker script in src/, and the template
+    says where with a "# @inline src/<file>" line inside a YAML block scalar. Put each file's
+    text there, indented like the marker, so the template deploys on its own."""
+    done = []
+    for tpl in sorted(root.glob("*.yaml")):
+        text = tpl.read_text(encoding="utf-8")
+
+        def put(m: re.Match) -> str:
+            body = (root / m.group(2)).read_text(encoding="utf-8").replace("\r\n", "\n").rstrip("\n")
+            done.append(m.group(2))
+            return "\n".join((m.group(1) + line) if line.strip() else "" for line in body.split("\n"))
+
+        new = _INLINE.sub(put, text)
+        if new != text:
+            tpl.write_text(new, encoding="utf-8")
+    return done
+
+
+def app_source(app: str, iac: str = "terraform") -> Path:
+    return APPS / app if iac == "terraform" else PORTS / iac / app
+
+
+def copy_app(app: str, dest: Path, iac: str = "terraform") -> Path:
+    """Copy an app's IaC (no state, no build output) to dest, with LF line endings, so what
+    deploys is byte-for-byte the same on Windows and Linux. Ports get the app's src/ next to
+    them; a CloudFormation template gets that code inlined and then no src/ (the template
+    is the whole app, as it would be in a real CloudFormation repo)."""
+    if iac not in IAC_TOOLS:
+        raise CatalogError(f"unknown IaC tool {iac!r}")
     if dest.exists():
         shutil.rmtree(dest)
-    shutil.copytree(APPS / app, dest, ignore=shutil.ignore_patterns(
-        ".terraform", ".build", "*.tfstate", "*.tfstate.*", ".terraform.lock.hcl"))
+    ignore = shutil.ignore_patterns(".terraform", ".build", "*.tfstate", "*.tfstate.*", ".terraform.lock.hcl",
+                                    "cdk.out", "__pycache__", ".pulumi", "Pulumi.*.yaml")
+    shutil.copytree(app_source(app, iac), dest, ignore=ignore)
+    if iac != "terraform":
+        shutil.copytree(APPS / app / "src", dest / "src", ignore=ignore)
     normalize_eol(dest)
+    if iac == "cloudformation":
+        render_inline(dest)
+        shutil.rmtree(dest / "src")
     return dest
+
+
+def iac_files(root: Path, iac: str = "terraform") -> dict[str, str]:
+    """The IaC source files of a copied app (not its Lambda/container code), by name."""
+    pats = {"terraform": ["*.tf"], "cloudformation": ["*.yaml", "*.yml", "*.json"],
+            "cdk": ["*.py", "cdk.json"], "pulumi": ["*.py", "Pulumi.yaml"]}[iac]
+    out = {}
+    for pat in pats:
+        for p in sorted(root.glob(pat)):
+            out[p.name] = p.read_text(encoding="utf-8")
+    return out
 
 
 _NAME_ATTR = re.compile(r'^\s*(?:name|function_name|family|alarm_name|bucket)\s*=\s*"[^"$]*\$\{var\.prefix\}-([a-z0-9][a-z0-9-]*?)-?(?:\$\{[^"]*)?"',
@@ -186,7 +300,7 @@ def check_fault(fault: Fault) -> list[str]:
     has_edit = bool(final_edits(fault))
     has_aws = any(ph.get("aws") for ph in d["phases"])
     if gt.get("expect_no_iac_change") and has_edit:
-        errs.append("expect_no_iac_change but the final state has Terraform edits")
+        errs.append("expect_no_iac_change but the final state has IaC edits")
     if has_aws and not has_edit and not gt.get("expect_no_iac_change"):
         errs.append("out-of-band only fault should set expect_no_iac_change")
     for gf in gt.get("faults", []):
@@ -215,12 +329,46 @@ def check_fault(fault: Fault) -> list[str]:
     return errs
 
 
+def check_ports(data: dict) -> list[str]:
+    """The fault's tool and ports are well formed, and it resolves on its own tool."""
+    errs = []
+    tool = data.get("iac") or "terraform"
+    if tool not in IAC_TOOLS:
+        return [f"iac {tool!r} not in {IAC_TOOLS}"]
+    gt_ids = {g.get("id") for g in data.get("ground_truth", {}).get("faults", [])}
+    for name, port in (data.get("ports") or {}).items():
+        if name not in IAC_TOOLS or name == "terraform":
+            errs.append(f"ports: {name!r} is not another IaC tool")
+            continue
+        if "phases" in port and len(port["phases"]) != len(data.get("phases", [])):
+            errs.append(f"ports.{name}: {len(port['phases'])} phases, the fault has {len(data.get('phases', []))}")
+        for gid, over in (port.get("ground_truth") or {}).items():
+            if gid not in gt_ids:
+                errs.append(f"ports.{name}.ground_truth: no fault {gid!r}")
+            extra = set(over) - set(PORT_GT_REPLACE) - {"localize_any"}
+            if extra:
+                errs.append(f"ports.{name}.ground_truth.{gid}: unknown keys {sorted(extra)}")
+            for k in ("localize_any", "fix_remove_any", "fix_add_any", "wrong_fix_any"):
+                for rx in over.get(k, []):
+                    try:
+                        re.compile(rx, re.I)
+                    except re.error as e:
+                        errs.append(f"ports.{name}.ground_truth.{gid}.{k}: bad regex {rx!r}: {e}")
+        for gid in gt_ids - set(port.get("ground_truth") or {}):
+            errs.append(f"ports.{name}: no ground truth for fault {gid} (its iac_resources are Terraform addresses)")
+    try:
+        resolve(data)
+    except CatalogError as e:
+        errs.append(str(e))
+    return errs
+
+
 def check_edits(fault: Fault, work: Path) -> list[str]:
     """Apply every phase's edits to a scratch copy: anchors unique, revert exact,
     removal regexes match the injected text and addition regexes don't match it."""
     errs = []
-    root = copy_app(fault.app, work)
-    healthy = {p.name: p.read_text(encoding="utf-8") for p in root.glob("*.tf")}
+    root = copy_app(fault.app, work, fault.iac)
+    healthy = iac_files(root, fault.iac)
     originals: list[tuple[str, str]] = []
     try:
         for ph in fault.phases:
@@ -234,7 +382,7 @@ def check_edits(fault: Fault, work: Path) -> list[str]:
                 originals += [(n, t) for n, t in got if n not in seen]
     except CatalogError as e:
         return [str(e)]
-    injected = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.tf")).lower()
+    injected = "\n".join(iac_files(root, fault.iac).values()).lower()
     touched = "\n".join(e["after"] for e in final_edits(fault)).lower()
     for gf in fault.gt.get("faults", []):
         if not gf.get("fix_add_may_match_injected"):
@@ -245,7 +393,7 @@ def check_edits(fault: Fault, work: Path) -> list[str]:
         if rem and final_edits(fault) and not any(re.search(rx, injected, re.I) for rx in rem):
             errs.append(f"{gf['id']}: no fix_remove_any regex matches the injected files")
     revert(root, originals)
-    after = {p.name: p.read_text(encoding="utf-8") for p in root.glob("*.tf")}
+    after = iac_files(root, fault.iac)
     if after != healthy:
         errs.append("revert did not restore the healthy files exactly")
     return errs
@@ -253,7 +401,7 @@ def check_edits(fault: Fault, work: Path) -> list[str]:
 
 def injected_copy(fault: Fault, work: Path) -> Path:
     """A copy of the app with the fault's final edits applied (what a deploy would ship)."""
-    root = copy_app(fault.app, work)
+    root = copy_app(fault.app, work, fault.iac)
     apply_edits(root, final_edits(fault))
     return root
 

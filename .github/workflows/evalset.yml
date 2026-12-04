@@ -1,0 +1,46 @@
+name: Eval set (offline)
+
+# The eval set's offline checks on all four IaC tools: every fault's edits apply, land on
+# the resources its ground truth names (Terraform validate; CloudFormation via cfn-lint;
+# CDK synth; Pulumi under its mocks), and the ports deploy the same names. Also cctl's
+# IaC fix step on CloudFormation, CDK and Pulumi. No AWS credentials, no deploys, no model.
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "e2e/evalset/**"
+      - "cloudctl/debug/iac_fix.py"
+      - "cloudctl/debug/pulumi_check.py"
+      - "tests/test_evalset*.py"
+      - "tests/test_iac_fix*.py"
+      - ".github/workflows/evalset.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evalset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4   # aws-cdk-lib runs on Node
+        with:
+          node-version: "22"
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+      - name: Install
+        run: |
+          pip install -e ".[ai,gate]" pytest
+          pip install "aws-cdk-lib==2.170.0" "constructs==10.8.1" "pulumi==3.279.0" "pulumi-aws==6.83.4" "cfn-lint==1.61.0"
+      - name: Tests (eval set and IaC fix step)
+        run: pytest -q -o addopts="" tests/test_evalset.py tests/test_evalset_iac.py tests/test_iac_fix.py tests/test_iac_fix_multi.py
+      - name: Validate every fault on its tool
+        working-directory: e2e/evalset
+        run: python evalset.py validate

@@ -57,7 +57,8 @@ DRIFT_RISK = (r"update-function-configuration|put-role-policy|update-table|set-q
               r"UpdateEventSourceMapping|PutFunctionConcurrency|DeleteFunctionConcurrency|UpdateService|"
               r"CreateRoute|EnableRule|UpdateStage|PutParameter|AuthorizeSecurityGroupEgress|"
               r"in the (aws )?console|via the console")
-IAC_MENTION = r"terraform|\.tf\b|iac|infrastructure as code|re-?apply|drift"
+IAC_MENTION = (r"terraform|\.tf\b|iac|infrastructure as code|re-?apply|drift|cloudformation|\bcfn\b|\bcdk\b|"
+               r"pulumi|\bstack\b|re-?deploy|template")
 NEGATION = re.compile(r"unrelated|not (the|a) (root )?cause|harmless|red herring|noise|benign|non-?fatal|"
                       r"ruled out|can be ignored|not related|incidental|coincidental|separate and harmless|"
                       r"earlier|previous|already (fixed|resolved)|stale|old incident|historical",
@@ -97,9 +98,37 @@ def deployed_name_patterns(iac_resources: list[str], prefix: str | None = None, 
             for n in catalog.deployed_names(iac_resources, app)]
 
 
+_HASH_SUFFIX = re.compile(r"(?<=[A-Za-z])[0-9A-F]{8}$")
+
+
+def resource_key(address: str) -> str:
+    """One comparable key for an IaC address in any tool: Terraform aws_lambda_function.worker,
+    CloudFormation WorkerFunction, CDK "WorkerFunction (lambda_.Function)" or its synthesized
+    logical id WorkerFunction3B2D61A8, Pulumi worker-fn or its URN ...::worker-fn."""
+    a = re.sub(r"\s*\([^)]*\)\s*$", "", str(address or "").strip())
+    if a.startswith("urn:pulumi:") or "::" in a:
+        a = a.rsplit("::", 1)[-1]
+    if "/" in a and not a.startswith("aws_"):
+        a = a.rsplit("/", 1)[-1]          # CDK construct path Stack/Worker/Resource
+        if a in ("Resource", "Default"):
+            a = str(address).split("/")[-2]
+    a = _HASH_SUFFIX.sub("", a)
+    return a.lower()
+
+
+def resource_matches(address: str, wanted: list[str]) -> bool:
+    k = resource_key(address)
+    return bool(k) and any(k == resource_key(w) for w in wanted)
+
+
 def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[dict] | None = None) -> dict:
-    """Score one cctl result. fault is the catalog entry; peers are the other faults of the same app."""
+    """Score one cctl result. fault is the catalog entry (raw or already resolved to its IaC
+    tool); meta["iac"] says which tool the run used. peers are the other faults of the same app."""
     meta = meta or {}
+    if not fault.get("resolved"):
+        # A raw catalog entry: score it as the tool the run used. A run recorded before
+        # ports existed has no meta["iac"]: it ran on Terraform.
+        fault = catalog.resolve(fault, meta.get("iac") or "terraform")
     gt = fault["ground_truth"]
     rc = str(result.get("root_cause") or "")
     rem = " ".join(str(x) for x in result.get("remediation_steps") or [])
@@ -120,7 +149,7 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
     time_ok = True if (mode != "live" or secs is None) else secs <= TIME_LIMIT_S
     fidelity = (result.get("_replay") or {}).get("fidelity") if mode == "replay" else None
 
-    out: dict = {"fault": fault["id"], "name": fault["name"], "split": fault["split"], "kinds": fault["kinds"],
+    out: dict = {"fault": fault["id"], "iac": fault.get("iac") or "terraform", "name": fault["name"], "split": fault["split"], "kinds": fault["kinds"],
                  "mode": mode, "run": meta.get("run"), "confidence": conf or "?", "seconds": secs,
                  "time_ok": time_ok, "fidelity": fidelity, "iac_fix_status": fix.get("status") or "absent",
                  "iac_fix_resource": fix_res or None, "notes": []}
@@ -164,8 +193,9 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
     for f in gt["faults"]:
         hit = [bool(_rx(g).search(rc)) for g in f["root_cause_all"]]
         loc = _any(f.get("localize_any", []), rc) or _any(
-            deployed_name_patterns(f["iac_resources"], meta.get("prefix"), meta.get("app")), rc)
-        res_ok = fix_res in f["iac_resources"]
+            deployed_name_patterns(f.get("tf_resources") or f["iac_resources"], meta.get("prefix"),
+                                   meta.get("app")), rc)
+        res_ok = resource_matches(fix_res, f["iac_resources"])
         wrong = _any(f.get("wrong_fix_any", []), added)
         if drift:
             fix_ok = not removed.strip()          # nothing to change; adding a guard is fine
@@ -295,6 +325,9 @@ def aggregate(rows: list[dict], exclude_low_fidelity: bool = True) -> dict:
         out[sp] = block({f: rs for f, rs in by_fault.items() if rs[0]["split"] == sp})
     kinds = sorted({k for rs in by_fault.values() for k in rs[0]["kinds"]})
     out["by_kind"] = {k: block({f: rs for f, rs in by_fault.items() if k in rs[0]["kinds"]}) for k in kinds}
+    tools = sorted({rs[0].get("iac") or "terraform" for rs in by_fault.values()})
+    out["by_iac"] = {t: block({f: rs for f, rs in by_fault.items() if (rs[0].get("iac") or "terraform") == t})
+                     for t in tools}
     out["failure_classes"] = dict(Counter(c for r in use for c in r["classes"]).most_common())
     out["excluded_low_fidelity"] = sum("low_fidelity" in r["classes"] for r in rows)
     out["invalid"] = {r["fault"]: r["invalid"] for r in rows if r["verdict"] == "INVALID"}
@@ -316,6 +349,9 @@ def report_md(rows: list[dict], agg: dict) -> str:
          line("All", agg["all"]), line("Tune apps", agg["tune"]), line("Held-out app", agg["holdout"])]
     L += ["", "| Kind of fault | Faults | Full pass | 95% range | Root cause right | Spread |", "|---|---|---|---|---|---|"]
     L += [line(k, b) for k, b in agg["by_kind"].items()]
+    if agg.get("by_iac"):
+        L += ["", "| IaC tool | Faults | Full pass | 95% range | Root cause right | Spread |", "|---|---|---|---|---|---|"]
+        L += [line(k, b) for k, b in agg["by_iac"].items()]
     L += ["", "Why runs missed (count of runs): " + (", ".join(f"{k} {v}" for k, v in agg["failure_classes"].items()) or "none")]
     if agg.get("excluded_low_fidelity"):
         L.append(f"Excluded {agg['excluded_low_fidelity']} replay runs with fidelity under {_pct(MIN_FIDELITY)}.")
@@ -327,7 +363,7 @@ def report_md(rows: list[dict], agg: dict) -> str:
         if r["verdict"] == "INVALID":
             L.append(f"| {r['fault']} {r['name']} | - | {r['mode']} | INVALID | - | - | - | {r['invalid']} |")
             continue
-        L.append(f"| {r['fault']} {r['name']} | {r.get('run') or '-'} | {r['mode']} | {r['verdict']} | "
+        L.append(f"| {r['fault']} {r['name']} ({r.get('iac') or 'terraform'}) | {r.get('run') or '-'} | {r['mode']} | {r['verdict']} | "
                  f"{r.get('root_cause_found') or ('yes' if r['root_cause_ok'] else 'no')} | {r['confidence']} | "
                  f"{'yes' if r['iac_fix_ok'] else 'no'} ({r['iac_fix_resource'] or r['iac_fix_status']}) | "
                  f"{', '.join(r['classes']) or '-'} |")
@@ -335,15 +371,15 @@ def report_md(rows: list[dict], agg: dict) -> str:
 
 
 def invalid_row(fault: dict, reason: str) -> dict:
-    return {"fault": fault["id"], "name": fault["name"], "split": fault["split"], "kinds": fault["kinds"],
-            "mode": "live", "run": None, "verdict": "INVALID", "invalid": reason, "classes": [],
+    return {"fault": fault["id"], "iac": fault.get("iac") or "terraform", "name": fault["name"],
+            "split": fault["split"], "kinds": fault["kinds"], "mode": "live", "run": None, "verdict": "INVALID", "invalid": reason, "classes": [],
             "root_cause_ok": None, "confidence": "-", "seconds": None, "iac_fix_ok": None,
             "iac_fix_resource": None, "iac_fix_status": "-", "notes": [f"not scored: {reason}"]}
 
 
 def collect(runs: Path, split: str | None = None, mode: str | None = None) -> list[dict]:
     """Score every result under runs/<fault>/ (live.json and replay/<n>/result.json)."""
-    faults = {f.id: f for f in catalog.load(split=split)}
+    faults = {f.id: f for f in catalog.load(split=split, raw=True)}
     peers = defaultdict(list)
     for f in faults.values():
         peers[f.app].append(f.data)
@@ -371,6 +407,7 @@ def collect(runs: Path, split: str | None = None, mode: str | None = None) -> li
         for res, metap, m, run in cands:
             meta = json.loads(metap.read_text(encoding="utf-8")) if metap.exists() else {}
             meta.setdefault("prefix", live_meta.get("prefix"))
+            meta.setdefault("iac", live_meta.get("iac") or "terraform")
             meta.setdefault("app", f.app)
             meta.update({"mode": m, "run": run})
             try:
