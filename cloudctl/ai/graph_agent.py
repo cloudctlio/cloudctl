@@ -2832,6 +2832,39 @@ def _distinctive_tokens(text: str) -> list[str]:
     ]
 
 
+_PAIR_RE = re.compile(
+    r"^(?:(?P<k>[a-z][a-z0-9_.]{1,40})=(?P<v>[a-z0-9_.*/:-]{1,80})"          # key=value
+    r"|(?P<w1>[a-z]{2,12})[-/:](?P<n1>\d{1,6})"                               # tcp-80, port/443
+    r"|(?P<n2>\d{1,6})[-/:](?P<w2>[a-z]{2,12}))$")                              # 443/tcp
+_NEAR = 60
+
+
+def _fact_in(tok: str, text: str) -> bool:
+    """Whether a fact token is in fetched text. Verbatim first. A model also
+    writes a fact in its own shape: "fromport=80" or "tcp-80" for data stored
+    as "fromport": 80 / "ipprotocol": "tcp", ... "fromport": 80. For those two
+    shapes only (key=value, and a word joined to a number), the token counts
+    when both parts appear as whole words within a short span of each other.
+    Identifiers (sg-…, ARNs, names) are never split, so a near-miss name can
+    not pass on its pieces."""
+    if tok in text:
+        return True
+    m = _PAIR_RE.match(tok)
+    if not m:
+        return False
+    a, b = (m.group("k"), m.group("v")) if m.group("k") else \
+        ((m.group("w1"), m.group("n1")) if m.group("w1") else (m.group("w2"), m.group("n2")))
+    wa = re.compile(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])")
+    wb = re.compile(r"(?<![a-z0-9.])" + re.escape(b) + r"(?![a-z0-9])")
+    pb = [x.start() for x in wb.finditer(text)]
+    if not pb:
+        return False
+    for x in wa.finditer(text):
+        if any(abs(y - x.start()) <= _NEAR for y in pb):
+            return True
+    return False
+
+
 def _observed_is_traceable(observed: str, corpus: str) -> tuple[bool, str]:
     """Anti-fabrication: a CONFIRMED prediction must quote data that actually
     exists in the fetched corpus. Fabrication lives in specific FACTS —
@@ -2847,7 +2880,7 @@ def _observed_is_traceable(observed: str, corpus: str) -> tuple[bool, str]:
         # penalise a legitimately prose-phrased observation on this check.
         return True, ""
     corpus = _norm_times(corpus)
-    matched = sum(1 for t in distinctive if t in corpus)
+    matched = sum(1 for t in distinctive if _fact_in(t, corpus))
     if matched * 2 < len(distinctive):
         return False, ("observed facts not traceable to fetched data "
                        f"({matched}/{len(distinctive)} specific tokens found)")
@@ -2861,7 +2894,7 @@ def _has_traceable_fact(text: str, corpus: str) -> bool:
     to avoid downgrading legitimate prose observations), this REQUIRES a verified
     specific — used to gate manufacturing a CONFIRMED verdict out of prose."""
     corpus = _norm_times(corpus)
-    return any(t in corpus for t in _distinctive_tokens(_norm_times(text)))
+    return any(_fact_in(t, corpus) for t in _distinctive_tokens(_norm_times(text)))
 
 
 # ── Provenance trail (deterministic claim → source grounding) ─────────────────
@@ -2955,7 +2988,7 @@ def _build_report_provenance(
             continue  # pure prose — nothing verifiable either way
         scored: list[tuple[int, str, list[str]]] = []
         for key, text in entries.items():
-            matched = [t for t in toks if t in text]
+            matched = [t for t in toks if _fact_in(t, text)]
             matched += [q for q in quotes if q in plain[key]]
             if matched:
                 scored.append((len(matched), key, matched))

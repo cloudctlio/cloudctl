@@ -55,7 +55,8 @@ class Corpus:
             self.entries[k] = norm(json.dumps(v, default=str).lower())
 
     def find(self, needle: str) -> list[str]:
-        return [k for k, t in self.entries.items() if needle in t]
+        from cloudctl.ai.graph_agent import _fact_in  # noqa: PLC0415
+        return [k for k, t in self.entries.items() if _fact_in(needle, t)]
 
 
 def has_fact(text: str) -> bool:

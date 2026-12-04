@@ -489,6 +489,21 @@ def _ground_remediation(d: dict, fix: Optional[dict], iac_root: Optional[str], a
                                                   "replaced_with_iac_step", "target")}
 
 
+def _spg_text(d: dict) -> str:
+    """What the engine links to IaC changes: the whole diagnosis, the claims
+    that could not be traced to fetched data included. Those were moved out of
+    the evidence so they do not count as fact, but the engine does not take
+    them as fact either: it proves each change it links (exists in the IaC
+    history, on the failing path, not called harmless) before it compiles a
+    fix. Leaving them out cut the engine off from the right fix on w02, where
+    the only sentence naming the port ("Only TCP-80 egress exists") had been
+    flagged unsourced."""
+    parts = [str(d.get("root_cause") or "")]
+    parts += [str(e) for e in d.get("evidence") or []]
+    parts += [str(u) for u in d.get("unverified_claims") or [] if isinstance(u, str)]
+    return " ".join(p for p in parts if p.strip())
+
+
 def _spg_pass(d: dict, iac_root: str, issue: str, deadline: Optional[float] = None
               ) -> tuple[Optional[dict], Optional[dict]]:
     """The Setting Provenance Graph pass: set CLOUDCTL_SPG_BASELINE to the
@@ -512,7 +527,7 @@ def _spg_pass(d: dict, iac_root: str, issue: str, deadline: Optional[float] = No
                     return f"{it['resource_type']}.{it['resource_name']}"
             return item_key
         drift = from_diff_first(df.get("drift") or [], addr)
-        text = " ".join([str(d.get("root_cause") or "")] + [str(e) for e in d.get("evidence") or []])
+        text = _spg_text(d)
         sig_path = _os_spg.environ.get("CLOUDCTL_SPG_SIGNATURES", "")
         sig = SignatureModel.load(sig_path) if sig_path else None
         res = analyze(iac_root, text, issue or "", baseline=baseline, drift=drift, signatures=sig)
