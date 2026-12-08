@@ -89,8 +89,13 @@ def _branches(rep: dict) -> list[dict]:
                 concl = a.get("reason", "")
         if not concl:
             concl = "(the run file did not keep this branch's conclusion)"
-        preds = ([{"verdict": "REFUTED"}] * int(bv.get("n_refuted") or 0)
-                 + [{"verdict": "CONFIRMED"}] * int(bv.get("n_confirmed") or 0))
+        n_ref, n_conf = int(bv.get("n_refuted") or 0), int(bv.get("n_confirmed") or 0)
+        downs = [str(x) for x in bv.get("downgrades") or []]
+        n_untested = max(0, int(bv.get("n_predictions") or 0) - n_ref - n_conf)
+        preds = ([{"verdict": "REFUTED"} for _ in range(n_ref)]
+                 + [{"verdict": "CONFIRMED"} for _ in range(n_conf)]
+                 + [{"verdict": "UNTESTED", **({"_downgraded": downs[i]} if i < len(downs) else {})}
+                    for i in range(n_untested)])
         out.append({"hypothesis": {"service": svc}, "confirmed": bool(bv.get("confirmed")),
                     "conclusion": concl, "predictions_tested": preds})
     return out

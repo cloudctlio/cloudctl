@@ -160,8 +160,8 @@ def test_heartbeat_after_a_quiet_spell_names_the_step():
     clk.t += 2
     prog.tick()
     hb = [e for e in ev if e.kind == P.HEARTBEAT]
-    assert hb and hb[0].message.startswith("Still working: testing each possible cause, waiting on "
-                                           "aws_read ecs.describe_services for ecs")
+    assert hb and hb[0].message.startswith("Still working: testing each possible cause, 0:21 into this step, "
+                                           "waiting on aws_read ecs.describe_services for ecs (21 s)")
 
 
 def test_time_spent_waiting_for_the_operator_is_not_called_slow():
@@ -182,7 +182,7 @@ def test_status_line_shows_clock_step_and_what_it_waits_on():
     prog.activity("model reply for ecs", "investigate", kind="model")
     clk.t += 125
     assert prog.status_line() == ("2:05 / 8:00 budget · Testing each possible cause · "
-                                  "waiting on model reply for ecs (125 s)")
+                                  "waiting on model reply for ecs (2:05)")
 
 
 def test_watchdog_thread_ticks_and_stops():
@@ -223,23 +223,124 @@ def test_node_findings_read_what_each_step_returned():
         {"hypothesis": {"service": "iam"}, "confirmed": False, "conclusion": "policy allows it",
          "predictions_tested": [{"verdict": "REFUTED"}]},
         {"hypothesis": {"service": "lambda"}, "confirmed": False, "conclusion": ""}]})
-    assert note == "1 of 3 supported"
-    assert items == [(P.FINDING, "Supported: dynamodb: WCU is 1"),
+    assert note == "1 backed by the data, 1 ruled out, 1 not settled"
+    assert items == [(P.FINDING, "Backed by the data: dynamodb: WCU is 1"),
                      (P.RULED_OUT, "Ruled out: iam: policy allows it"),
-                     (P.FINDING, "Not settled: lambda: no conclusion recorded")]
+                     (P.FINDING, "Not settled yet: lambda, because no prediction was tested against "
+                                 "the data yet. Its notes: no conclusion recorded")]
 
     note, items = P.node_findings("diff_first", {"diff_first": {
         "causes": [{"change": {"event_name": "UpdateTable", "resource_name": "orders",
                                "time": "19:14Z"}}],
         "not_causes": ["a", "b"], "unchecked_leads": []}})
     assert items[0] == (P.FINDING, "Change that lines up with the onset: UpdateTable on orders at 19:14Z")
-    assert items[1] == (P.RULED_OUT, "2 recent changes ruled out (undone or re-applied since)")
+    assert items[1] == (P.RULED_OUT, "2 recent changes ruled out (undone, re-applied or older "
+                                     "than the incident)")
 
     note, items = P.node_findings("synthesize", {"final_report": {"root_cause": "WCU 1",
                                                                   "confidence": "HIGH"}})
     assert note == "HIGH confidence" and items == [(P.FINDING, "Draft root cause: WCU 1")]
     assert P.node_findings("falsify", {"final_report": {"_falsification": {"survived": True}}})[0] == \
         "the answer held up"
+
+
+def test_a_branch_whose_words_say_confirmed_but_cctl_did_not_count_says_why():
+    # Dec 4 live w02: the real cause read "The hypothesis is confirmed" under a
+    # bare "Not settled" label. The label now gives cctl's own reason.
+    note, items = P.node_findings("investigate", {"branch_results": [
+        {"hypothesis": {"service": "ec2"}, "confirmed": False,
+         "conclusion": "The hypothesis is confirmed. The SG egress rule allows TCP 80",
+         "predictions_tested": [{"verdict": "UNTESTED", "_downgraded": "quote not found"}]},
+        {"hypothesis": {"service": "ecs"}, "confirmed": False, "conclusion": "half fits",
+         "predictions_tested": [{"verdict": "CONFIRMED"}, {"verdict": "REFUTED"}]},
+        {"hypothesis": {"service": "s3"}, "confirmed": False,
+         "conclusion": "investigation branch did not complete (time); never fully tested"}]})
+    assert note == "0 backed by the data, 0 ruled out, 3 not settled"
+    assert items[0] == (P.FINDING, "Not settled yet: ec2, because the test results it reported could not "
+                                   "be matched to data cctl read. Its notes: The hypothesis is confirmed. "
+                                   "The SG egress rule allows TCP 80")
+    assert "because some of its checks fit the data and some did not" in items[1][1]
+    assert "because its check did not finish in time" in items[2][1]
+
+
+def test_synthesis_names_a_real_side_issue_as_not_the_cause():
+    note, items = P.node_findings("synthesize", {"final_report": {
+        "root_cause": "SG egress allows 80, not 443", "confidence": "HIGH",
+        "alternatives_considered": [
+            {"hypothesis": "Backlog alarm has no actions", "reason": "true, but it does not stop workers",
+             "verdict": "partial"},
+            {"hypothesis": "IAM lost sqs:ReceiveMessage", "reason": "policy allows it", "verdict": "ruled_out"}],
+        "additional_causes": [{"root_cause": "queue visibility timeout too short"}]}})
+    assert items == [
+        (P.FINDING, "Draft root cause: SG egress allows 80, not 443"),
+        (P.FINDING, "Also a cause: queue visibility timeout too short"),
+        (P.FINDING, "Real but not the cause of this incident: Backlog alarm has no actions "
+                    "(true, but it does not stop workers)")]
+
+
+def _raw_diff_first(**kw):
+    base = {"expected_kind": "terraform", "window": {}, "drift": [], "changes": [], "explanation": {},
+            "notes": [], "symptoms": []}
+    base.update(kw)
+    return {"diff_first": base}
+
+
+def test_diff_first_raw_result_shows_changes_it_could_not_place():
+    # Dec 4 live w02: the step returns its raw result (explanation, changes),
+    # not the report's compact form, so a security group change that happened
+    # read as "no recent change found". Both shapes are read now.
+    sg = {"time": "2026-12-04T17:51:27Z", "event_name": "ModifySecurityGroupRules",
+          "resource_name": "w02-worker-sg", "status": "candidate"}
+    old = {"time": "2026-12-04T17:40:00Z", "event_name": "CreateService", "resource_name": "worker",
+           "status": "superseded"}
+    noise = {"time": "2026-12-04T17:50:00Z", "event_name": "PutMetricData", "resource_name": "x",
+             "status": "unmatched"}
+    note, items = P.node_findings("diff_first", _raw_diff_first(changes=[sg, old, noise]))
+    assert note == "0 likely, 0 to check, 1 not yet tied to the symptom, 1 ruled out"
+    assert items[0] == (P.FINDING, "Recent change, not yet tied to the symptom: ModifySecurityGroupRules "
+                                   "on w02-worker-sg at 2026-12-04T17:51:27Z")
+    assert items[1][0] == P.RULED_OUT
+
+    lead = {"summary": "ModifySecurityGroupRules on w02-worker-sg at 17:51:27Z by terraform",
+            "resource_key": "aws_security_group.worker"}
+    note, items = P.node_findings("diff_first", _raw_diff_first(
+        changes=[sg], explanation={"newer_than_metrics": [lead]},
+        notes=["stopped at the 40s budget; some reads were skipped"]))
+    assert note == "0 likely, 1 to check, 0 ruled out"     # the SG change is listed once, as a lead
+    assert items == [(P.FINDING, "Recent change to check: " + lead["summary"]),
+                     (P.FINDING, "Not every change was read: stopped at the 40s budget; "
+                                 "some reads were skipped")]
+
+
+def test_diff_first_that_did_not_run_does_not_say_no_change():
+    for d in ({"error": "diff-first checks did not finish within the time budget"},
+              {"ran": False, "error": "skipped: turned off"}, {}):
+        note, items = P.node_findings("diff_first", {"diff_first": d})
+        assert note in ("not checked", "not run")
+        assert items[0][0] == P.SKIPPED and "Recent changes were not checked" in items[0][1]
+    note, _ = P.node_findings("diff_first", _raw_diff_first())
+    assert note == "no recent change found"
+
+
+def test_a_wait_that_just_began_does_not_read_as_zero_seconds():
+    clk = _Clock()
+    prog, _ = _stream(clk)
+    prog.stage_start("iac_fix")
+    clk.t += 28
+    prog.activity("model reply (triage)", "iac_fix", kind="model")
+    clk.t += 0.4
+    line = prog.status_line()
+    assert "model reply (triage) (just started)" in line and "(0 s)" not in line
+
+
+def test_heartbeat_keeps_iac_capitalized():
+    clk = _Clock()
+    prog, ev = _stream(clk, heartbeat_s=20)
+    prog.stage_start("iac_fix")
+    clk.t += 21
+    prog.tick()
+    hb = [e for e in ev if e.kind == P.HEARTBEAT]
+    assert hb and hb[0].message == "Still working: finding the fix in your IaC, 0:21 into this step."
 
 
 @pytest.mark.parametrize("bad", [None, [], "x", {"hypotheses": "x"}, {"branch_results": [None, 3]},

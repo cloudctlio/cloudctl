@@ -304,7 +304,7 @@ class Progress:
         items = self.inflight()
         if not items:
             return ""
-        parts = [f"{a['label']} ({a['age']:.0f} s)" for a in items[:n]]
+        parts = [f"{a['label']} ({_age_text(a['age'])})" for a in items[:n]]
         more = len(items) - n
         if more > 0:
             parts.append(f"{more} more")
@@ -410,8 +410,12 @@ class Progress:
 
             if now - self._last_emit >= self.heartbeat_s:
                 stages = self.active_stages()
-                step = stages[0][1]["label"] if stages else "Working"
-                msg = f"Still working: {step.lower()}"
+                if stages:
+                    st = stages[0][1]
+                    msg = (f"Still working: {_lower_first(st['label'])}, "
+                           f"{fmt_s(now - st['started'])} into this step")
+                else:
+                    msg = "Still working"
                 wait = self._waiting_on(3)
                 if wait:
                     msg += f", waiting on {wait}"
@@ -565,10 +569,26 @@ def describe_result(raw: Any) -> str:
     return "ok"
 
 
+def _age_text(age: float) -> str:
+    """How long something has been waited on. Under a few seconds it has
+    only just started, and "0 s" reads like a fault."""
+    if age < 3:
+        return "just started"
+    return f"{age:.0f} s" if age < 60 else fmt_s(age)
+
+
+def _lower_first(label: str) -> str:
+    """'Finding the fix in your IaC' -> 'finding the fix in your IaC' (keeps
+    acronyms and names as written)."""
+    return label[:1].lower() + label[1:] if label else label
+
+
 def _cause_text(c: Any) -> str:
     if isinstance(c, str):
         return c
     if isinstance(c, dict):
+        if isinstance(c.get("summary"), str) and c["summary"]:
+            return c["summary"]
         ch = c.get("change") if isinstance(c.get("change"), dict) else c
         who = ch.get("resource_name") or ch.get("resource_key") or ""
         what = ch.get("event_name") or ch.get("summary") or ch.get("what") or ""
@@ -576,6 +596,103 @@ def _cause_text(c: Any) -> str:
         s = " ".join(x for x in (what, "on " + who if who else "", "at " + when if when else "") if x)
         return s or json.dumps(c, default=str)
     return str(c)
+
+
+# Change statuses (cloudctl.debug.diff_first.changes) that mean "this change
+# can't be the cause": undone, re-applied, or older than the incident.
+_NOT_CAUSE = ("before_window", "superseded", "reverted", "restored")
+# Statuses that never touch the app, so they are not "recent changes" at all.
+_NOT_A_CHANGE = ("unmatched", "failed_call", "observer", "context")
+
+
+def _diff_first_findings(df: dict) -> tuple[str | None, list[tuple[str, str]]]:
+    """The diff-first step's findings. Reads both shapes it comes in: the raw
+    result the graph step returns (explanation, changes, notes) and the
+    compact one the final report carries (causes, unchecked_leads, not_causes).
+    Says plainly when the checks did not run, instead of "no change found"."""
+    items: list[tuple[str, str]] = []
+    if not isinstance(df, dict) or not df:
+        return "not run", [(SKIPPED, "Recent changes were not checked")]
+    err = df.get("error")
+    if err or df.get("ran") is False:
+        why = _short(str(err or "it did not run"), 160)
+        return "not checked", [(SKIPPED, f"Recent changes were not checked: {why}")]
+    if "explanation" in df or "changes" in df:      # raw result from the step
+        ex = df.get("explanation") or {}
+        causes = [_cause_text(c) for c in ex.get("causes") or []]
+        leads = [_cause_text(c) for c in (ex.get("newer_than_metrics") or [])
+                 + (ex.get("unplaced_drift") or [])]
+        changes = [c for c in df.get("changes") or [] if isinstance(c, dict)]
+        nots = [c for c in changes if c.get("status") in _NOT_CAUSE]
+        seen = " ".join(causes + leads).lower()
+        others = [c for c in changes
+                  if c.get("status") not in _NOT_CAUSE + _NOT_A_CHANGE
+                  and str(c.get("resource_name") or "").lower() not in seen]
+        drift = [x for x in df.get("drift") or [] if isinstance(x, dict) and not x.get("observer")]
+        notes = [str(n) for n in df.get("notes") or [] if "budget" in str(n)]
+    else:                                            # compact form in the report
+        causes = [_cause_text(c) for c in df.get("causes") or []]
+        leads = [_cause_text(c) for c in df.get("unchecked_leads") or []]
+        nots = list(df.get("not_causes") or [])
+        others = []
+        drift = list(df.get("drift") or [])
+        notes = []
+    for c in causes[:3]:
+        items.append((FINDING, f"Change that lines up with the onset: {_short(c, 160)}"))
+    for c in leads[:2]:
+        items.append((FINDING, f"Recent change to check: {_short(c, 160)}"))
+    for c in others[:3]:
+        items.append((FINDING, "Recent change, not yet tied to the symptom: "
+                               + _short(_cause_text(c), 160)))
+    if nots:
+        items.append((RULED_OUT, f"{len(nots)} recent change{'s' if len(nots) != 1 else ''} "
+                                 "ruled out (undone, re-applied or older than the incident)"))
+    if drift:
+        items.append((FINDING, f"{len(drift)} setting{'s' if len(drift) != 1 else ''} "
+                               "differ from your IaC"))
+    for n in notes[:1]:
+        items.append((FINDING, f"Not every change was read: {_short(n, 120)}"))
+    n_new = len(others)
+    if causes or leads or nots or n_new:
+        parts = [f"{len(causes)} likely", f"{len(leads)} to check"]
+        if n_new:
+            parts.append(f"{n_new} not yet tied to the symptom")
+        parts.append(f"{len(nots)} ruled out")
+        note = ", ".join(parts)
+    elif drift:
+        note = "no recent change found; settings differ from your IaC"
+    else:
+        note = "no recent change found"
+    return note, items
+
+
+
+def _branch_line(br: dict) -> tuple[str, str]:
+    """One tested cause as (kind, line). The label comes from cctl's own check
+    of the branch, not from the model's wording, and a cause that is not
+    settled says why, so a summary that reads "confirmed" can't sit under a
+    "not settled" label with nothing to explain it."""
+    svc = (br.get("hypothesis") or {}).get("service", "?")
+    concl = _short(br.get("conclusion", ""), 140) or "no conclusion recorded"
+    preds = [p for p in (br.get("predictions_tested") or []) if isinstance(p, dict)]
+    verdicts = [str(p.get("verdict", "")).upper() for p in preds]
+    n_conf, n_ref = verdicts.count("CONFIRMED"), verdicts.count("REFUTED")
+    if br.get("confirmed"):
+        return "supported", f"Backed by the data: {svc}: {concl}"
+    if n_ref and not n_conf:
+        return "ruled_out", f"Ruled out: {svc}: {concl}"
+    if br.get("_branch_error") or "did not complete" in str(br.get("conclusion", "")):
+        why = "its check did not finish in time"
+    elif n_conf and n_ref:
+        why = "some of its checks fit the data and some did not"
+    elif any(p.get("_downgraded") for p in preds):
+        why = "the test results it reported could not be matched to data cctl read"
+    elif not preds or not n_conf:
+        why = "no prediction was tested against the data yet"
+    else:
+        why = "the evidence is not strong enough yet"
+    return "open", f"Not settled yet: {svc}, because {why}. Its notes: {concl}"
+
 
 
 def node_findings(name: str, out: dict | None) -> tuple[str | None, list[tuple[str, str]]]:
@@ -610,24 +727,7 @@ def _node_findings(name: str, out: dict) -> tuple[str | None, list[tuple[str, st
             names = [str(f.get("component") if isinstance(f, dict) else f) for f in fmap[:4]]
             items.append((FINDING, "Failing now: " + ", ".join(names)))
     elif name == "diff_first":
-        df = out.get("diff_first") or {}
-        if isinstance(df, dict) and df.get("ran") is not False:
-            causes = df.get("causes") or []
-            for c in causes[:3]:
-                items.append((FINDING, f"Change that lines up with the onset: {_short(_cause_text(c), 160)}"))
-            leads = df.get("unchecked_leads") or []
-            for c in leads[:2]:
-                items.append((FINDING, f"Recent change to check: {_short(_cause_text(c), 160)}"))
-            nots = df.get("not_causes") or []
-            if nots:
-                items.append((RULED_OUT, f"{len(nots)} recent change{'s' if len(nots) != 1 else ''} "
-                                         "ruled out (undone or re-applied since)"))
-            drift = df.get("drift") or []
-            if drift:
-                items.append((FINDING, f"{len(drift)} setting{'s' if len(drift) != 1 else ''} "
-                                       "differ from your IaC"))
-            note = (f"{len(causes)} likely, {len(leads)} to check, {len(nots)} ruled out"
-                    if (causes or leads or nots) else "no recent change found")
+        note, items = _diff_first_findings(out.get("diff_first") or {})
     elif name == "triage":
         hyps = out.get("hypotheses") or []
         if hyps:
@@ -640,24 +740,21 @@ def _node_findings(name: str, out: dict) -> tuple[str | None, list[tuple[str, st
             items.append((FINDING, f"{len(hyps)} possible cause{'s' if len(hyps) != 1 else ''} "
                                    "to test: " + "; ".join(names)))
     elif name in ("investigate", "reinvestigate"):
-        brs = out.get("branch_results") or []
-        sup = 0
+        brs = [br for br in out.get("branch_results") or [] if isinstance(br, dict)]
+        sup = ruled = 0
         for br in brs:
-            if not isinstance(br, dict):
-                continue
-            svc = (br.get("hypothesis") or {}).get("service", "?")
-            concl = _short(br.get("conclusion", ""), 160) or "no conclusion recorded"
-            preds = [p for p in (br.get("predictions_tested") or []) if isinstance(p, dict)]
-            refuted = sum(1 for p in preds if p.get("verdict") == "REFUTED")
-            if br.get("confirmed"):
+            kind, msg = _branch_line(br)
+            if kind == "supported":
                 sup += 1
-                items.append((FINDING, f"Supported: {svc}: {concl}"))
-            elif refuted:
-                items.append((RULED_OUT, f"Ruled out: {svc}: {concl}"))
-            else:
-                items.append((FINDING, f"Not settled: {svc}: {concl}"))
+            elif kind == "ruled_out":
+                ruled += 1
+            items.append((RULED_OUT if kind == "ruled_out" else FINDING, msg))
         if brs:
-            note = f"{sup} of {len(brs)} supported"
+            open_ = len(brs) - sup - ruled
+            parts = [f"{sup} backed by the data", f"{ruled} ruled out"]
+            if open_:
+                parts.append(f"{open_} not settled")
+            note = ", ".join(parts)
     elif name == "log_intelligence":
         li = out.get("log_insights") or {}
         if isinstance(li, dict) and not li.get("_error"):
@@ -678,6 +775,18 @@ def _node_findings(name: str, out: dict) -> tuple[str | None, list[tuple[str, st
         if isinstance(r, dict) and r.get("root_cause"):
             note = f"{r.get('confidence', '?')} confidence"
             items.append((FINDING, f"Draft root cause: {_short(r['root_cause'], 200)}"))
+            for c in (r.get("additional_causes") or [])[:2]:
+                txt = c.get("root_cause") or c.get("cause") or c.get("summary") if isinstance(c, dict) else c
+                if txt:
+                    items.append((FINDING, f"Also a cause: {_short(txt, 160)}"))
+            # A cause that tested true but is not what broke this (a side issue)
+            # is named as such, so a "backed by the data" line above it doesn't
+            # read as a second answer.
+            for a in r.get("alternatives_considered") or []:
+                if isinstance(a, dict) and str(a.get("verdict", "")).lower() == "partial":
+                    items.append((FINDING, "Real but not the cause of this incident: "
+                                           f"{_short(a.get('hypothesis', ''), 120)}"
+                                           + (f" ({_short(a.get('reason', ''), 100)})" if a.get("reason") else "")))
     elif name == "critique":
         if out.get("critique_feedback"):
             note = "asked for a second look"
