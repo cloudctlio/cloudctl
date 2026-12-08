@@ -445,9 +445,11 @@ def _render_iac_fix(fix: dict) -> None:
     console.print()
 
 
-def _check_claims(d: dict, all_fetched, spg, account: Optional[str], region: str) -> None:
+def _check_claims(d: dict, all_fetched, spg, account: Optional[str], region: str,
+                  deadline: Optional[float] = None, progress=None) -> None:
     """Claim checks (cloudctl.debug.claims). CLOUDCTL_CLAIM_CHECKS=0 turns
-    them off; =offline checks against fetched data only, with no new reads."""
+    them off; =offline checks against fetched data only, with no new reads.
+    Reads stop at `deadline` (the command's time limit)."""
     import os as _os  # noqa: PLC0415
     mode = _os.environ.get("CLOUDCTL_CLAIM_CHECKS", "1")
     if mode == "0":
@@ -457,10 +459,30 @@ def _check_claims(d: dict, all_fetched, spg, account: Optional[str], region: str
         reader = None
         if mode != "offline":
             from cloudctl.debug.claims.aws import AwsReader  # noqa: PLC0415
-            reader = AwsReader.from_profile(account, region)
+            from cloudctl.debug.claims.bounded import bounded_reader  # noqa: PLC0415
+            reader = bounded_reader(AwsReader.from_profile(account, region), deadline, progress)
         check_report(d, all_fetched if isinstance(all_fetched, dict) else None, reader=reader, spg=spg)
     except Exception as exc:  # noqa: BLE001
         d["claim_checks"] = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def _claims_note(d: dict) -> tuple[Optional[str], list[tuple[str, str]]]:
+    """What the claim checks found, for the live progress."""
+    from cloudctl.ai import progress as _p  # noqa: PLC0415
+    cc = d.get("claim_checks") or {}
+    if not isinstance(cc, dict) or cc.get("error"):
+        return ("could not run" if cc else None), []
+    sm = cc.get("summary") or {}
+    items: list[tuple[str, str]] = []
+    for r in cc.get("removed_from_root_cause") or []:
+        items.append((_p.RULED_OUT, "Removed from the root cause, contradicted by the data: "
+                      + _p._short(r.get("text") if isinstance(r, dict) else r, 160)))
+    conf = cc.get("confidence")
+    if isinstance(conf, dict) and conf.get("from") != conf.get("to"):
+        items.append((_p.FINDING, f"Confidence {conf.get('from')} -> {conf.get('to')}"))
+    note = ", ".join(f"{sm[k]} {k.replace('_', ' ')}" for k in
+                     ("supported", "refuted", "unbacked", "not_checkable") if sm.get(k))
+    return note or None, items
 
 
 def _ground_remediation(d: dict, fix: Optional[dict], iac_root: Optional[str], all_fetched) -> None:
@@ -530,14 +552,22 @@ def _spg_pass(d: dict, iac_root: str, issue: str, deadline: Optional[float] = No
 
 
 def _iac_fix(diagnosis: dict, iac_dir: str, account: Optional[str], region: Optional[str],
-            deadline: Optional[float] = None) -> dict:
+            deadline: Optional[float] = None, spinner: bool = True) -> dict:
     from cloudctl.debug.iac_fix import suggest_fix  # noqa: PLC0415
+    if not spinner:   # the live progress line is already showing this step
+        return suggest_fix(diagnosis, iac_dir, profile=account, region=region or "us-east-1",
+                           deadline=deadline)
     with console.status("[dim]Looking up the blamed resource in your IaC...[/dim]"):
         return suggest_fix(diagnosis, iac_dir, profile=account, region=region or "us-east-1",
                            deadline=deadline)
 
 
 DEFAULT_POST_BUDGET_S = 45.0
+
+
+def _fmt_clock(seconds: float) -> str:
+    from cloudctl.ai.progress import fmt_s  # noqa: PLC0415
+    return fmt_s(seconds)
 
 
 def _command_deadline(t0: float) -> Optional[float]:
@@ -649,6 +679,18 @@ def debug_issue(
              "table. For automated grading (tests/harness/scorer.py) — the "
              "rendered table is lossy, the raw JSON is the actual grading input.",
     ),
+    progress_mode: Optional[str] = typer.Option(
+        None, "--progress",
+        help="With --agent: live progress while it analyzes. lines (default): the "
+             "step, what it found so far and why a step is slow; verbose: also every "
+             "cloud read; off: one status line only. Also CLOUDCTL_PROGRESS.",
+    ),
+    progress_json: Optional[str] = typer.Option(
+        None, "--progress-json",
+        help="With --agent: also write every progress event as one JSON object per "
+             "line to this file ('-' for stderr), for wrappers and dashboards. Also "
+             "CLOUDCTL_PROGRESS_JSON.",
+    ),
     reproduce: bool = typer.Option(
         False, "--reproduce",
         help="Opt in to ACTIVE REPRODUCTION: allow the agent to propose bounded, "
@@ -686,85 +728,115 @@ def debug_issue(
         if reproduce:
             _enable_active_reproduction()
 
-        if reproduce:
-            # Active reproduction pauses for interactive consent; a live spinner
-            # would clobber the prompt, so run without it.
-            raw, all_fetched = debug_incident_graph(
-                symptom=issue,
-                profile=account,
-                region=region or "us-east-1",
-                iac_root=iac_root,
-            )
-        else:
-            with console.status("[dim]Claude is driving the investigation (3 parallel branches)...[/dim]"):
+        # Live progress: what step it is on, what it is checking, what it has
+        # found so far, and a plain reason whenever a step runs long. One
+        # stream for the investigation and the steps after it.
+        from cloudctl.ai.progress import Progress  # noqa: PLC0415
+        from cloudctl.output.progress_view import (  # noqa: PLC0415
+            ProgressView, resolve_json_path, resolve_mode,
+        )
+        prog = Progress()
+        _limit = _command_deadline(_t_cmd0)
+        if _limit is not None:
+            prog.set_limit(_limit)
+        # Active reproduction pauses for interactive consent; a live status
+        # line would draw over the prompt, so it runs with printed lines only.
+        view = ProgressView(console, resolve_mode(progress_mode),
+                            resolve_json_path(progress_json), live=not reproduce,
+                            initial="Claude is driving the investigation (3 parallel branches)")
+        view.attach(prog)
+        prog.start_watchdog()
+        fix = None
+        try:
+            with view:
                 raw, all_fetched = debug_incident_graph(
                     symptom=issue,
                     profile=account,
                     region=region or "us-east-1",
                     iac_root=iac_root,
+                    progress=prog,
                 )
-        d = _json.loads(raw)
+                d = _json.loads(raw)
 
-        # Surface guardrail errors before rendering
-        if "error" in d and len(d) == 1:
-            warn(d["error"])
-            raise typer.Exit(1)
+                # Surface guardrail errors before rendering
+                if "error" in d and len(d) == 1:
+                    warn(d["error"])
+                    raise typer.Exit(1)
 
-        # Confidence is the verdict pipeline's alone. Past y/n answers matched
-        # on question keywords must not raise it: that added no evidence and
-        # put a non-evidence line into the evidence list.
+                # Confidence is the verdict pipeline's alone. Past y/n answers matched
+                # on question keywords must not raise it: that added no evidence and
+                # put a non-evidence line into the evidence list.
 
-        fix = None
-        if iac_root and d.get("root_cause"):
-            _deadline = _command_deadline(_t_cmd0)
-            if _deadline is not None:
-                # Whatever the investigation left, plus a floor so a fix can
-                # still be located and proposed after a run that used it all.
-                _deadline = max(_deadline, _time.monotonic() + 20)
-            # With a healthy baseline set, the Setting Provenance Graph picks
-            # the fix; the model-proposed edit is the fallback when it proves
-            # none (CLOUDCTL_SPG_PICK=0 keeps the old pick, the engine's result
-            # still goes in "spg"; CLOUDCTL_SPG_COMPARE=1 runs both and keeps
-            # the old one in "iac_fix_today").
-            import os as _os_pick  # noqa: PLC0415
-            spg, spg_fix = _spg_pass(d, iac_root, issue, deadline=_deadline)
-            if spg is not None:
-                d["spg"] = spg
-                # When the engine proved the very change the root cause names,
-                # that settles a contest the investigation left open.
-                try:
-                    from cloudctl.debug.spg.confidence import apply as _spg_conf  # noqa: PLC0415
-                    _spg_conf(d, spg)
-                except Exception:  # noqa: BLE001
-                    pass
-            if _os_pick.environ.get("CLOUDCTL_SPG_PICK", "1") == "0":
-                spg_fix = None
-            compare = _os_pick.environ.get("CLOUDCTL_SPG_COMPARE", "") == "1"
-            today_fix = _iac_fix(d, iac_root, account, region, deadline=_deadline) \
-                if (spg_fix is None or compare) else None
-            if spg_fix is not None:
-                fix = spg_fix
-                if today_fix is not None:
-                    d["iac_fix_today"] = today_fix
-            else:
-                fix = today_fix
-                if spg is not None and isinstance(fix, dict):
-                    fix.setdefault("source", "today")
-            d["iac_fix"] = fix
-            # The located resource is better evidence of how it is deployed
-            # than CloudTrail (which lags and only covers 24 h): let --resolve
-            # use it instead of refusing on an unknown deployment source.
-            if fix.get("resource") and d.get("deployment_source") in (None, "", "unknown", "manual"):
-                d["deployment_source"] = fix.get("kind")
-                d["iac_file_hint"] = f"{fix.get('file')}:{fix.get('lines')} ({fix.get('resource')})"
-        # Check every claim in the report against what cctl read, reading
-        # more where a claim needs it ("workers were killed": how many are
-        # running). Contradicted claims come out; confidence follows. Runs
-        # after the engine's proof so a raise from it cannot undo a drop here.
-        if d.get("root_cause"):
-            _check_claims(d, all_fetched, d.get("spg"), account, region or "us-east-1")
-        if d.get("root_cause"):
-            _ground_remediation(d, fix, iac_root, all_fetched)
+                _deadline = _command_deadline(_t_cmd0)
+                if iac_root and d.get("root_cause"):
+                    if _deadline is not None:
+                        # Whatever the investigation left, plus a floor so a fix can
+                        # still be located and proposed after a run that used it all.
+                        _deadline = max(_deadline, _time.monotonic() + 20)
+                        prog.set_limit(_deadline)
+                    prog.stage_start("iac_fix", deadline=_deadline)
+                    # With a healthy baseline set, the Setting Provenance Graph picks
+                    # the fix; the model-proposed edit is the fallback when it proves
+                    # none (CLOUDCTL_SPG_PICK=0 keeps the old pick, the engine's result
+                    # still goes in "spg"; CLOUDCTL_SPG_COMPARE=1 runs both and keeps
+                    # the old one in "iac_fix_today").
+                    import os as _os_pick  # noqa: PLC0415
+                    spg, spg_fix = _spg_pass(d, iac_root, issue, deadline=_deadline)
+                    if spg is not None:
+                        d["spg"] = spg
+                        # When the engine proved the very change the root cause names,
+                        # that settles a contest the investigation left open.
+                        try:
+                            from cloudctl.debug.spg.confidence import apply as _spg_conf  # noqa: PLC0415
+                            _spg_conf(d, spg)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if _os_pick.environ.get("CLOUDCTL_SPG_PICK", "1") == "0":
+                        spg_fix = None
+                    compare = _os_pick.environ.get("CLOUDCTL_SPG_COMPARE", "") == "1"
+                    today_fix = _iac_fix(d, iac_root, account, region, deadline=_deadline,
+                                         spinner=False) \
+                        if (spg_fix is None or compare) else None
+                    if spg_fix is not None:
+                        fix = spg_fix
+                        if today_fix is not None:
+                            d["iac_fix_today"] = today_fix
+                    else:
+                        fix = today_fix
+                        if spg is not None and isinstance(fix, dict):
+                            fix.setdefault("source", "today")
+                    d["iac_fix"] = fix
+                    # The located resource is better evidence of how it is deployed
+                    # than CloudTrail (which lags and only covers 24 h): let --resolve
+                    # use it instead of refusing on an unknown deployment source.
+                    if fix.get("resource") and d.get("deployment_source") in (None, "", "unknown", "manual"):
+                        d["deployment_source"] = fix.get("kind")
+                        d["iac_file_hint"] = f"{fix.get('file')}:{fix.get('lines')} ({fix.get('resource')})"
+                    _where = (f"{fix.get('resource')} in {fix.get('file')}:{fix.get('lines')}"
+                              if isinstance(fix, dict) and fix.get("resource") else None)
+                    prog.stage_end("iac_fix", _where or "no resource located")
+                    if _where:
+                        prog.finding(f"Fix goes in {_where}", "iac_fix")
+                # Check every claim in the report against what cctl read, reading
+                # more where a claim needs it ("workers were killed": how many are
+                # running). Contradicted claims come out; confidence follows. Runs
+                # after the engine's proof so a raise from it cannot undo a drop here.
+                if d.get("root_cause"):
+                    prog.stage_start("claim_checks", deadline=_deadline)
+                    _check_claims(d, all_fetched, d.get("spg"), account, region or "us-east-1",
+                                  deadline=_deadline, progress=prog)
+                    _note, _items = _claims_note(d)
+                    prog.stage_end("claim_checks", _note)
+                    for _k, _m in _items:
+                        prog.emit(_k, _m, "claim_checks")
+                if d.get("root_cause"):
+                    with prog.stage("remediation_check"):
+                        _ground_remediation(d, fix, iac_root, all_fetched)
+                prog.done(f"Analysis finished in {_fmt_clock(_time.monotonic() - _t_cmd0)}"
+                          + (f", confidence {d.get('confidence')}" if d.get("root_cause") else ""))
+                d["_progress"] = prog.summary()
+        finally:
+            prog.stop_watchdog()
 
         _render_agent_result(d, account)
         if fix is not None:

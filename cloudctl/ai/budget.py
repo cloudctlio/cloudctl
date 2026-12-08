@@ -130,6 +130,9 @@ class RunBudget:
         self.events: list[str] = []
         self.branch_progress: dict[str, dict] = {}
         self.background: dict[str, Any] = {}
+        # Live status stream (cloudctl.ai.progress.Progress), bound by
+        # debug_incident_graph; None outside an investigation.
+        self.progress = None
 
     # ── construction ────────────────────────────────────────────────────────
     @classmethod
@@ -259,8 +262,11 @@ class RunBudget:
 
     def skip(self, what: str) -> None:
         with self._lock:
-            if what not in self.skipped:
+            new = what not in self.skipped
+            if new:
                 self.skipped.append(what)
+        if new and self.progress is not None:
+            self.progress.skipped(what)
 
     def note(self, msg: str) -> None:
         with self._lock:
@@ -268,7 +274,16 @@ class RunBudget:
 
     def note_branch(self, key: str, partial: dict) -> None:
         with self._lock:
+            prev = self.branch_progress.get(key) or {}
             self.branch_progress[key] = dict(partial)
+        if self.progress is not None:
+            concl = str(partial.get("conclusion") or "").strip()
+            if concl and concl != str(prev.get("conclusion") or "").strip():
+                h = partial.get("hypothesis") or {}
+                svc = h.get("service", "?") if isinstance(h, dict) else str(h)
+                from cloudctl.ai.progress import _short  # noqa: PLC0415
+                self.progress.finding(f"So far on {svc}: {_short(concl, 160)}", "investigate",
+                                      branch=svc, branch_phase=partial.get("phase"))
 
     def report(self) -> dict:
         return {
@@ -329,20 +344,28 @@ def get(session_id: str | None) -> RunBudget:
 
 # ── budgeted model call ───────────────────────────────────────────────────────
 
-def converse(budget: RunBudget, client, phase: str, **kwargs) -> dict:
+def converse(budget: RunBudget, client, phase: str, *, activity: str | None = None,
+             **kwargs) -> dict:
     """client.converse(**kwargs) under the budget. Unbounded: a plain inline
     call (unchanged behavior). Bounded: refuse to start with no time left,
     abandon the call at the phase deadline (plus grace), and feed the observed
-    latency into the per-call estimate."""
-    if not budget.bounded:
-        return client.converse(**kwargs)
-    timeout = budget.call_timeout(phase)
-    if timeout <= 0:
-        raise BudgetSpent(f"no time left in {phase}")
-    t0 = time.monotonic()
-    resp = run_with_timeout(lambda: client.converse(**kwargs), timeout)
-    budget.observe_call(time.monotonic() - t0)
-    return resp
+    latency into the per-call estimate. `activity` names the call in the live
+    status ("model reply for ecs"); it is not sent to the model."""
+    from cloudctl.ai import progress as _progress  # noqa: PLC0415
+    prog = _progress.of(budget)
+    tok = prog.activity(activity or f"model reply ({phase})", phase, kind="model")
+    try:
+        if not budget.bounded:
+            return client.converse(**kwargs)
+        timeout = budget.call_timeout(phase)
+        if timeout <= 0:
+            raise BudgetSpent(f"no time left in {phase}")
+        t0 = time.monotonic()
+        resp = run_with_timeout(lambda: client.converse(**kwargs), timeout)
+        budget.observe_call(time.monotonic() - t0)
+        return resp
+    finally:
+        prog.activity_done(tok)
 
 
 # ── budgeted parallel tool dispatch ───────────────────────────────────────────
@@ -356,7 +379,8 @@ SERIAL_TOOLS = frozenset({"probe_http", "native_reproduce"})
 def run_tools(budget: RunBudget, phase: str,
               calls: list[tuple[str, dict]],
               fetch: Callable[[str, dict], str],
-              per_call_cap: int | None = None) -> list[str]:
+              per_call_cap: int | None = None,
+              who: str | None = None) -> list[str]:
     """Run one model turn's tool calls and return their raw outputs in order.
 
     Bounded budget: calls run in parallel, each abandoned at the tool timeout
@@ -365,9 +389,29 @@ def run_tools(budget: RunBudget, phase: str,
     running. Unbounded: the old behavior, one call after another.
     """
     import json as _json
+    from cloudctl.ai import progress as _progress  # noqa: PLC0415
+
+    prog = _progress.of(budget)
+    tag = f" for {who}" if who else ""
+
+    def _start(name: str, inp: dict) -> int:
+        return prog.activity(_progress.describe_tool(name, inp) + tag, phase, emit=True,
+                             tool=name)
+
+    def _tracked(name: str, inp: dict, tok: int | None = None) -> str:
+        """fetch() with a live-status check around it (start, outcome)."""
+        tok = _start(name, inp) if tok is None else tok
+        out = None
+        try:
+            out = fetch(name, inp)
+            return out
+        finally:
+            # A no-op when the call was already reported as timed out.
+            prog.activity_done(tok, _progress.describe_result(out) if out is not None else "failed",
+                               emit=True, tool=name)
 
     if not budget.bounded:
-        return [fetch(n, i) for n, i in calls]
+        return [_tracked(n, i) for n, i in calls]
 
     results: list[str | None] = [None] * len(calls)
     runnable: list[int] = []
@@ -388,14 +432,16 @@ def run_tools(budget: RunBudget, phase: str,
 
     round_start = time.monotonic()
     boxes: dict[int, "queue.Queue[tuple[bool, Any]]"] = {}
+    toks: dict[int, int] = {}
     for i in parallel:
         box: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
         boxes[i] = box
         name, inp = calls[i]
+        toks[i] = _start(name, inp)
 
-        def _target(name=name, inp=inp, box=box):
+        def _target(name=name, inp=inp, box=box, tok=toks[i]):
             try:
-                box.put((True, fetch(name, inp)))
+                box.put((True, _tracked(name, inp, tok)))
             except BaseException as exc:  # noqa: BLE001
                 box.put((False, exc))
 
@@ -404,7 +450,7 @@ def run_tools(budget: RunBudget, phase: str,
     for i in serial:
         name, inp = calls[i]
         try:
-            results[i] = fetch(name, inp)
+            results[i] = _tracked(name, inp)
         except Exception as exc:  # noqa: BLE001
             results[i] = _json.dumps({"error": str(exc)})
 
@@ -415,6 +461,11 @@ def run_tools(budget: RunBudget, phase: str,
             ok, value = boxes[i].get(timeout=wait) if wait > 0 else boxes[i].get_nowait()
         except queue.Empty:
             budget.note(f"{calls[i][0]} abandoned at tool timeout")
+            prog.activity_done(toks[i], "timed out", emit=True, tool=calls[i][0])
+            prog.emit(_progress.SLOW,
+                      f"A cloud read ({_progress.describe_tool(*calls[i])}) did not answer in "
+                      f"{time.monotonic() - round_start:.0f} s; cctl went on without it.", phase,
+                      tool=calls[i][0])
             results[i] = _json.dumps({
                 "error": f"{calls[i][0]} did not return within the time budget; "
                          "treat this check as not done",
