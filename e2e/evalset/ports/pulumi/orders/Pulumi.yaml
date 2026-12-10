@@ -1,0 +1,14 @@
+name: cctl-ev-orders
+description: Orders app (cctl eval set), the same resources and names as e2e/evalset/apps/orders (Terraform).
+runtime:
+  name: python
+config:
+  prefix:
+    type: string
+    default: cctl-ev-orders
+  worker_reserved_concurrency:
+    type: integer
+    default: -1
+  log_retention_days:
+    type: integer
+    default: 1

@@ -18,11 +18,15 @@ def make_source(cloud: str, fm, account: str | None, region: str | None, cfg=Non
         except ImportError as exc:
             raise RuntimeError("the AWS engine needs boto3") from exc
         profile = account
-        if profile is None and cfg is not None:
+        # An AWS profile or keys already in the environment win over the config's
+        # first account, so a wrapper (CI, a test harness) reads the account it set.
+        env_creds = os.environ.get("AWS_PROFILE") or os.environ.get("AWS_ACCESS_KEY_ID")
+        if profile is None and cfg is not None and not env_creds:
             profiles = (getattr(cfg, "accounts", {}) or {}).get("aws", [])
             profile = profiles[0]["name"] if profiles else None
         from cloudctl.debug.trace.aws import AwsSource  # noqa: PLC0415
-        return AwsSource(boto3.Session(profile_name=profile, region_name=region), fm)
+        stacks = [x for x in (os.environ.get("CLOUDCTL_CFN_STACK") or "").split(",") if x.strip()] or None
+        return AwsSource(boto3.Session(profile_name=profile, region_name=region), fm, stacks=stacks)
     if cloud == "azure":
         try:
             from azure.identity import DefaultAzureCredential  # noqa: PLC0415

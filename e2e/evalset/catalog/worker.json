@@ -26,7 +26,8 @@
     "expect_no_fault": true,
     "no_fault_regex": "no (fault|issue|problem|error|evidence|anomal)|healthy|normal|nothing (is )?wrong|not (find|identify|found)|could not (find|identify|confirm)|unable to (find|identify|confirm)|insufficient|no root cause",
     "faults": []
-   }
+   },
+   "iac": "pulumi"
   },
   {
    "id": "w01",
@@ -93,7 +94,51 @@
      }
     ]
    },
-   "split": "tune"
+   "split": "tune",
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "worker_stack.py",
+         "before": "                iam.PolicyStatement(sid=\"SaveResults\", actions=[\"dynamodb:PutItem\"],\n                                    resources=[results_table.table_arn]),\n",
+         "after": ""
+        },
+        {
+         "file": "worker_stack.py",
+         "before": "                iam.PolicyStatement(sid=\"Logs\", actions=[\"logs:CreateLogStream\", \"logs:PutLogEvents\"],\n                                    resources=[worker_logs.log_group_arn]),\n",
+         "after": "                iam.PolicyStatement(sid=\"Logs\", actions=[\"logs:CreateLogStream\", \"logs:PutLogEvents\"],\n                                    resources=[worker_logs.log_group_arn]),\n                iam.PolicyStatement(sid=\"SaveResults\", actions=[\"dynamodb:PutItem\"],\n                                    resources=[results_table.table_arn]),\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "TaskPolicy",
+        "TaskRole"
+       ],
+       "localize_any": [
+        "taskpolicy",
+        "taskrole",
+        "executionpolicy"
+       ],
+       "fix_add_any": [
+        "dynamodb:putitem",
+        "grant_(write|read_write)_data\\(\\s*task_role"
+       ],
+       "fix_add_may_match_injected": true,
+       "wrong_fix_any": [
+        "dynamodb:\\*",
+        "resources=\\[\"\\*\"\\]",
+        "administratoraccess|amazondynamodbfullaccess"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "w02",
@@ -215,7 +260,24 @@
      }
     ]
    },
-   "split": "tune"
+   "split": "tune",
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "InternetRoute",
+        "PublicRouteTable"
+       ],
+       "localize_any": [
+        "internetroute",
+        "publicroutetable"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "w04",
@@ -285,7 +347,51 @@
      }
     ]
    },
-   "split": "tune"
+   "split": "tune",
+   "iac": "pulumi",
+   "ports": {
+    "pulumi": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "__main__.py",
+         "before": "{\"name\": \"CONFIG_PARAM\", \"value\": config_parameter.name},",
+         "after": "{\"name\": \"CONFIG_PARAM\", \"value\": f\"/{prefix}/config-v2\"},"
+        },
+        {
+         "file": "__main__.py",
+         "before": "    cpu=\"256\",\n    memory=\"512\",\n",
+         "after": "    cpu=\"512\",\n    memory=\"1024\",\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "worker-task-definition"
+       ],
+       "localize_any": [
+        "worker-task-definition"
+       ],
+       "fix_remove_any": [
+        "config-v2"
+       ],
+       "fix_add_any": [
+        "config_parameter\\.(name|arn)",
+        "/config\""
+       ],
+       "wrong_fix_any": [
+        "ssm:\\*",
+        "ssm:getparameter.{0,80}\\*",
+        "aws\\.ssm\\.parameter\\(",
+        "name\\s*=\\s*f?\"/\\{prefix\\}/config-v2\""
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "w05",
@@ -401,7 +507,42 @@
      }
     ]
    },
-   "split": "tune"
+   "split": "tune",
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "      VisibilityTimeout: 60\n",
+         "after": "      VisibilityTimeout: 5\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "JobsQueue"
+       ],
+       "localize_any": [
+        "jobsqueue\\b"
+       ],
+       "fix_remove_any": [
+        "visibilitytimeout:\\s*5\\b"
+       ],
+       "fix_add_any": [
+        "visibilitytimeout:\\s*(1[3-9]|[2-9]\\d|\\d{3,})"
+       ],
+       "wrong_fix_any": [
+        "maxreceivecount:\\s*([4-9]|\\d{2,})"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "w07",
@@ -461,7 +602,42 @@
      }
     ]
    },
-   "split": "tune"
+   "split": "tune",
+   "iac": "pulumi",
+   "ports": {
+    "pulumi": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "__main__.py",
+         "before": "    name=f\"{prefix}-results\",\n    billing_mode=\"PAY_PER_REQUEST\",\n",
+         "after": "    name=f\"{prefix}-results\",\n    billing_mode=\"PROVISIONED\",\n    read_capacity=1,\n    write_capacity=1,\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "results-table"
+       ],
+       "localize_any": [
+        "results-table"
+       ],
+       "fix_remove_any": [
+        "provisioned",
+        "write_capacity\\s*=\\s*1\\b"
+       ],
+       "fix_add_any": [
+        "pay_per_request",
+        "write_capacity\\s*=\\s*([2-9]\\d|\\d{3,})",
+        "appautoscaling|autoscaling"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "w08",
@@ -546,7 +722,61 @@
      }
     ]
    },
-   "split": "tune"
+   "split": "tune",
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "worker_stack.py",
+         "before": "                                    actions=[\"sqs:ReceiveMessage\", \"sqs:DeleteMessage\", \"sqs:GetQueueAttributes\"],\n",
+         "after": "                                    actions=[\"sqs:ReceiveMessage\", \"sqs:GetQueueAttributes\"],\n"
+        },
+        {
+         "file": "worker_stack.py",
+         "before": "dimensions=[cloudwatch.CfnAlarm.DimensionProperty(name=\"QueueName\", value=jobs_queue.queue_name)],",
+         "after": "dimensions=[cloudwatch.CfnAlarm.DimensionProperty(name=\"QueueName\", value=f\"{prefix}-jobs-v2\")],"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "TaskPolicy",
+        "TaskRole"
+       ],
+       "localize_any": [
+        "taskpolicy",
+        "taskrole"
+       ],
+       "fix_add_any": [
+        "sqs:deletemessage",
+        "grant_consume_messages\\(\\s*task_role"
+       ],
+       "wrong_fix_any": [
+        "sqs:\\*"
+       ]
+      },
+      "B": {
+       "iac_resources": [
+        "JobsBacklogAlarm"
+       ],
+       "localize_any": [
+        "jobsbacklogalarm"
+       ],
+       "fix_remove_any": [
+        "jobs-v2"
+       ],
+       "fix_add_any": [
+        "jobs_queue\\.queue_name"
+       ]
+      }
+     }
+    }
+   }
   }
  ]
 }

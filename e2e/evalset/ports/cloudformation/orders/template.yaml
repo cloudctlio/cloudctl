@@ -1,0 +1,387 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Orders app (cctl eval set): HTTP API -> api Lambda -> DynamoDB + SQS -> worker Lambda
+  -> receipts in S3 + OrderProcessed on a custom EventBridge bus -> notifier Lambda.
+  Same resources and names as e2e/evalset/apps/orders (Terraform).
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: cctl-ev-orders
+    Description: Name prefix for every resource.
+  WorkerReservedConcurrency:
+    Type: Number
+    Default: -1
+    Description: Reserved concurrency for the order worker. -1 means no reservation (uses the account pool).
+  LogRetentionDays:
+    Type: Number
+    Default: 1
+    Description: CloudWatch Logs retention for the Lambda log groups.
+
+Conditions:
+  WorkerHasReservation: !Not [!Equals [!Ref WorkerReservedConcurrency, -1]]
+
+Resources:
+  # Orders table: one item per order, status moves PENDING -> PROCESSED.
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Prefix}-orders
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+
+  # Receipts bucket: the worker writes receipts/<order_id>.json for orders that ask for one.
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${Prefix}-receipts-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  OrdersDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${Prefix}-orders-dlq
+      MessageRetentionPeriod: 86400
+
+  OrdersQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${Prefix}-orders
+      VisibilityTimeout: 30
+      MessageRetentionPeriod: 86400
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrdersDlq.Arn
+        maxReceiveCount: 3
+
+  # Custom bus: the worker publishes OrderProcessed, the notifier consumes it.
+  OrdersBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub ${Prefix}-bus
+
+  OrderProcessedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${Prefix}-order-processed
+      EventBusName: !Ref OrdersBus
+      EventPattern:
+        source: ["cctl.orders"]
+        detail-type: ["OrderProcessed"]
+      Targets:
+        - Id: notifier
+          Arn: !GetAtt NotifierFunction.Arn
+
+  # ── IAM ─────────────────────────────────────────────────────────────────────
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-api-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: lambda.amazonaws.com }
+
+  ApiPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-api-policy
+      Roles: [!Ref ApiRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !GetAtt ApiLogGroup.Arn
+          - Sid: Orders
+            Effect: Allow
+            Action: [dynamodb:PutItem, dynamodb:GetItem]
+            Resource: !GetAtt OrdersTable.Arn
+          - Sid: Enqueue
+            Effect: Allow
+            Action: [sqs:SendMessage]
+            Resource: !GetAtt OrdersQueue.Arn
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-worker-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: lambda.amazonaws.com }
+
+  WorkerPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-worker-policy
+      Roles: [!Ref WorkerRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !GetAtt WorkerLogGroup.Arn
+          - Sid: Consume
+            Effect: Allow
+            Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+            Resource: !GetAtt OrdersQueue.Arn
+          - Sid: Orders
+            Effect: Allow
+            Action: [dynamodb:UpdateItem]
+            Resource: !GetAtt OrdersTable.Arn
+          - Sid: WriteReceipts
+            Effect: Allow
+            Action: [s3:PutObject]
+            Resource: !Sub ${ReceiptsBucket.Arn}/receipts/*
+          - Sid: Publish
+            Effect: Allow
+            Action: [events:PutEvents]
+            Resource: !GetAtt OrdersBus.Arn
+
+  NotifierRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Prefix}-notifier-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Principal: { Service: lambda.amazonaws.com }
+
+  NotifierPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${Prefix}-notifier-policy
+      Roles: [!Ref NotifierRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !GetAtt NotifierLogGroup.Arn
+          - Sid: MarkNotified
+            Effect: Allow
+            Action: [dynamodb:UpdateItem]
+            Resource: !GetAtt OrdersTable.Arn
+
+  # ── Lambda ──────────────────────────────────────────────────────────────────
+  # Log groups are created here (not by Lambda) so deleting the stack removes them.
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-api
+      RetentionInDays: !Ref LogRetentionDays
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-worker
+      RetentionInDays: !Ref LogRetentionDays
+
+  NotifierLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${Prefix}-notifier
+      RetentionInDays: !Ref LogRetentionDays
+
+  # api: POST /orders and GET /orders/{id}
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [ApiLogGroup, ApiPolicy]
+    Properties:
+      FunctionName: !Sub ${Prefix}-api
+      Timeout: 10
+      MemorySize: 256
+      Role: !GetAtt ApiRole.Arn
+      Runtime: python3.12
+      Handler: index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrdersTable
+          QUEUE_URL: !Ref OrdersQueue
+      Code:
+        ZipFile: |
+          # @inline src/api.py
+
+  # worker: consumes the orders queue
+  WorkerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [WorkerLogGroup, WorkerPolicy]
+    Properties:
+      FunctionName: !Sub ${Prefix}-worker
+      Timeout: 10
+      MemorySize: 256
+      ReservedConcurrentExecutions: !If [WorkerHasReservation, !Ref WorkerReservedConcurrency, !Ref AWS::NoValue]
+      Role: !GetAtt WorkerRole.Arn
+      Runtime: python3.12
+      Handler: index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrdersTable
+          RECEIPT_BUCKET: !Ref ReceiptsBucket
+          BUS_NAME: !Ref OrdersBus
+          BASE_MS: "200"
+          ITEM_MS: "300"
+      Code:
+        ZipFile: |
+          # @inline src/worker.py
+
+  WorkerEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt OrdersQueue.Arn
+      FunctionName: !GetAtt WorkerFunction.Arn
+      BatchSize: 1
+
+  # notifier: EventBridge OrderProcessed -> marks the order notified
+  NotifierFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: [NotifierLogGroup, NotifierPolicy]
+    Properties:
+      FunctionName: !Sub ${Prefix}-notifier
+      Timeout: 10
+      MemorySize: 128
+      Role: !GetAtt NotifierRole.Arn
+      Runtime: python3.12
+      Handler: index.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref OrdersTable
+      Code:
+        ZipFile: |
+          # @inline src/notifier.py
+
+  NotifierEventsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref NotifierFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt OrderProcessedRule.Arn
+
+  # ── HTTP API ────────────────────────────────────────────────────────────────
+  OrdersApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${Prefix}-api
+      ProtocolType: HTTP
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref OrdersApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  CreateOrderRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref OrdersApi
+      RouteKey: POST /orders
+      Target: !Sub integrations/${ApiIntegration}
+
+  GetOrderRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref OrdersApi
+      RouteKey: GET /orders/{id}
+      Target: !Sub integrations/${ApiIntegration}
+
+  # Throttled so a public test endpoint can't run up a bill.
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref OrdersApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 30
+        ThrottlingBurstLimit: 60
+
+  ApiGatewayPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ApiFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${OrdersApi}/*/*
+
+  # ── Alarms ──────────────────────────────────────────────────────────────────
+  DlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-orders-dlq-not-empty
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrdersDlq.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Prefix}-api-5xx
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref OrdersApi
+        - Name: Stage
+          Value: $default
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/
+  OrdersTable:
+    Value: !Ref OrdersTable
+  OrdersQueueUrl:
+    Value: !Ref OrdersQueue
+  OrdersDlqUrl:
+    Value: !Ref OrdersDlq
+  WorkerFunction:
+    Value: !Ref WorkerFunction
+  WorkerEventSourceMapping:
+    Value: !Ref WorkerEventSourceMapping
+  ReceiptsBucket:
+    Value: !Ref ReceiptsBucket
+  EventBus:
+    Value: !Ref OrdersBus
+  ApiId:
+    Value: !Ref OrdersApi
+  ApiFunction:
+    Value: !Ref ApiFunction
+  NotifierFunction:
+    Value: !Ref NotifierFunction
+  OrderProcessedRule:
+    # Ref on a rule on a custom bus is "bus|rule"; the drivers want the rule name.
+    Value: !Select [1, !Split ["|", !Ref OrderProcessedRule]]

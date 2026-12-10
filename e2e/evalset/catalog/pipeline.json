@@ -26,7 +26,8 @@
     "expect_no_fault": true,
     "no_fault_regex": "no (fault|issue|problem|error|evidence|anomal)|healthy|normal|nothing (is )?wrong|not (find|identify|found)|could not (find|identify|confirm)|unable to (find|identify|confirm)|insufficient|no root cause",
     "faults": []
-   }
+   },
+   "iac": "cdk"
   },
   {
    "id": "p01",
@@ -88,7 +89,44 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "pulumi",
+   "ports": {
+    "pulumi": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "__main__.py",
+         "before": "            {\"Sid\": \"SaveResults\", \"Effect\": \"Allow\", \"Action\": [\"dynamodb:PutItem\"],\n             \"Resource\": results_table.arn},\n",
+         "after": "            {\"Sid\": \"SaveResults\", \"Effect\": \"Allow\", \"Action\": [\"dynamodb:PutItem\"],\n             \"Resource\": catalog_table.arn},\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "pipeline-policy",
+        "pipeline-role"
+       ],
+       "localize_any": [
+        "pipeline-policy"
+       ],
+       "fix_remove_any": [
+        "catalog_table\\.arn"
+       ],
+       "fix_add_any": [
+        "results_table\\.arn"
+       ],
+       "wrong_fix_any": [
+        "dynamodb:\\*",
+        "\"resource\":\\s*\"\\*\""
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "p02",
@@ -148,7 +186,43 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "          MAX_RECORDS_PARAM: !Ref MaxRecordsParameter\n",
+         "after": "          MAX_RECORDS_PARAM: !Sub /${Prefix}/max_records\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "ValidateFunction"
+       ],
+       "localize_any": [
+        "validatefunction"
+       ],
+       "fix_remove_any": [
+        "/max_records"
+       ],
+       "fix_add_any": [
+        "!ref\\s+maxrecordsparameter",
+        "/max-records"
+       ],
+       "wrong_fix_any": [
+        "name:\\s*!sub\\s+\"?/\\$\\{prefix\\}/max_records"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "p03",
@@ -261,7 +335,22 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "UploadsRule"
+       ],
+       "localize_any": [
+        "uploadsrule"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "p05",
@@ -320,7 +409,42 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "      TableName: !Sub ${Prefix}-catalog\n      BillingMode: PAY_PER_REQUEST\n",
+         "after": "      TableName: !Sub ${Prefix}-catalog\n      BillingMode: PROVISIONED\n      ProvisionedThroughput:\n        ReadCapacityUnits: 1\n        WriteCapacityUnits: 1\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "CatalogTable"
+       ],
+       "localize_any": [
+        "catalogtable"
+       ],
+       "fix_remove_any": [
+        "provisioned",
+        "readcapacityunits:\\s*1\\b"
+       ],
+       "fix_add_any": [
+        "pay_per_request",
+        "readcapacityunits:\\s*([2-9]\\d*|\\d{2,})\\b",
+        "autoscaling|scalabletarget"
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "p06",
@@ -407,7 +531,59 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "pulumi",
+   "ports": {
+    "pulumi": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "__main__.py",
+         "before": "            {\"Sid\": \"Notify\", \"Effect\": \"Allow\", \"Action\": [\"sns:Publish\"],\n             \"Resource\": done_topic.arn},\n",
+         "after": ""
+        },
+        {
+         "file": "__main__.py",
+         "before": "    value=\"100\",\n",
+         "after": "    value=\"10\",\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "pipeline-policy",
+        "pipeline-role"
+       ],
+       "localize_any": [
+        "pipeline-policy"
+       ],
+       "fix_add_any": [
+        "sns:publish"
+       ],
+       "wrong_fix_any": [
+        "sns:\\*"
+       ]
+      },
+      "B": {
+       "iac_resources": [
+        "max-records-parameter"
+       ],
+       "localize_any": [
+        "max-records-parameter"
+       ],
+       "fix_remove_any": [
+        "value\\s*=\\s*\"10\""
+       ],
+       "fix_add_any": [
+        "value\\s*=\\s*\"100\""
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "p07",
@@ -474,7 +650,48 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "cdk",
+   "ports": {
+    "cdk": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "pipeline_stack.py",
+         "before": "                \"CATALOG_TABLE\": catalog_table.table_name,\n",
+         "after": "                \"CATALOG_TABLE\": f\"{prefix}-catalog-v2\",\n"
+        },
+        {
+         "file": "pipeline_stack.py",
+         "before": "                \"MAX_RECORDS_PARAM\": max_records_parameter.parameter_name,\n",
+         "after": "                \"MAX_RECORDS_PARAM\": max_records_parameter.parameter_name,\n                \"SCHEMA_WARNINGS\": \"true\",\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "EnrichFunction"
+       ],
+       "localize_any": [
+        "enrichfunction"
+       ],
+       "fix_remove_any": [
+        "catalog-v2"
+       ],
+       "fix_add_any": [
+        "catalog_table\\.table_name",
+        "-catalog\""
+       ],
+       "wrong_fix_any": [
+        "table_name\\s*=\\s*f?\"\\{prefix\\}-catalog-v2\""
+       ]
+      }
+     }
+    }
+   }
   },
   {
    "id": "p08",
@@ -614,7 +831,50 @@
      }
     ]
    },
-   "split": "holdout"
+   "split": "holdout",
+   "iac": "cloudformation",
+   "ports": {
+    "cloudformation": {
+     "phases": [
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "          MAX_RECORDS_PARAM: !Ref MaxRecordsParameter\n",
+         "after": "          MAX_RECORDS_PARAM: !Sub /${Prefix}/max_records\n"
+        }
+       ]
+      },
+      {},
+      {
+       "edits": [
+        {
+         "file": "template.yaml",
+         "before": "          EventBridgeEnabled: true\n",
+         "after": "          EventBridgeEnabled: false\n"
+        }
+       ]
+      }
+     ],
+     "ground_truth": {
+      "A": {
+       "iac_resources": [
+        "UploadsBucket"
+       ],
+       "localize_any": [
+        "uploadsbucket",
+        "eventbridgeenabled:\\s*false"
+       ],
+       "fix_remove_any": [
+        "eventbridgeenabled:\\s*false"
+       ],
+       "fix_add_any": [
+        "eventbridgeenabled:\\s*true"
+       ]
+      }
+     }
+    }
+   }
   }
  ]
 }

@@ -695,14 +695,19 @@ def debug_issue(
       cloudctl debug "checkout service degraded" --account my-profile
       cloudctl debug "something broke" --dry-run
     """
-    cfg = require_init()
-
     if engine == "trace":
+        # The trace engine needs no stored config: it reads with the credentials in
+        # the environment (or --account) and maps the app from --iac-root.
         import os as _os_tr  # noqa: PLC0415
+
+        from cloudctl.config.manager import ConfigManager as _CM  # noqa: PLC0415
         from cloudctl.debug.trace.cli import run_from_cli  # noqa: PLC0415
+        _cfg = _CM()
         run_from_cli(issue, cloud, account, region, iac_root or _os_tr.environ.get("CLOUDCTL_IAC_ROOT"),
-                     json_out, record, replay, console, cfg)
+                     json_out, record, replay, console, _cfg if _cfg.is_initialized else None)
         return
+
+    cfg = require_init()
 
     if agent:
         import time as _time  # noqa: PLC0415

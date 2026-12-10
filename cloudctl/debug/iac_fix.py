@@ -1,7 +1,8 @@
 """IaC-grounded fix suggestion — read-only.
 
 After a diagnosis, find the resource the root cause blames in the operator's own
-Terraform or CDK (Python) source and propose a concrete diff against it. Nothing
+Terraform, CloudFormation, CDK (Python) or Pulumi (Python) source and propose a
+concrete diff against it. Nothing
 is written to the operator's tree, committed or applied.
 
 Pipeline (each step generic across resource types, no service vocabulary):
@@ -13,14 +14,20 @@ Pipeline (each step generic across resource types, no service vocabulary):
                    Terraform: terraform.tfstate (physical name/id/arn -> address),
                    a string literal equal to the name inside a resource block,
                    a var.X whose default equals the name, or the block label.
-                   CDK Python: a construct call whose id or a keyword string
-                   argument equals the name.
+                   CloudFormation: the stack's own resource list (physical id
+                   -> logical id, when CLOUDCTL_CFN_STACK names the stack), a
+                   property set to the name, a !Sub name pattern that matches
+                   it, or the logical id.
+                   CDK / Pulumi Python: a construct or resource call whose id,
+                   or a keyword string or f-string pattern, matches the name;
+                   Pulumi's local state (name/id/arn -> resource name).
                    No match -> say so; never guess a file.
   3. propose     — the configured model (any provider, via make_model_client)
                    sees ONLY the located block(s) and returns exact old/new
                    text. Edits outside the located text are rejected.
-  4. check       — apply to a temp copy and run `terraform validate` or
-                   `cdk synth` when available. Otherwise the suggestion is
+  4. check       — apply to a temp copy and run `terraform validate`,
+                   `cdk synth`, cfn-lint, or the Pulumi program under
+                   Pulumi's mocks, when available. Otherwise the suggestion is
                    labelled UNVERIFIED. A passing check proves the change is
                    well-formed, not that it fixes the incident.
 
@@ -42,17 +49,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 _SKIP_DIRS = {".git", ".terraform", "cdk.out", "node_modules", ".venv", "venv",
-              "__pycache__", ".pytest_cache", "tests", "test"}
+              "__pycache__", ".pytest_cache", "tests", "test", ".pulumi-state"}
 _MAX_FILES = 400
 _MAX_FILE_BYTES = 200_000
 _COPY_IGNORE = shutil.ignore_patterns(".git", ".terraform", "cdk.out", "node_modules",
-                                      ".venv", "venv", "__pycache__")
+                                      ".venv", "venv", "__pycache__", ".pulumi-state")
 
 
 @dataclass
 class Located:
-    kind: str                 # terraform | cdk
-    address: str              # aws_dynamodb_table.orders | OrdersTable (Table)
+    kind: str                 # terraform | cdk | cloudformation | pulumi
+    address: str              # aws_dynamodb_table.orders | OrdersTable (Table) |
+                              # OrdersTable (AWS::DynamoDB::Table) | orders-table (aws.dynamodb.Table)
     file: str                 # path relative to root
     start: int                # 1-based, inclusive
     end: int
@@ -126,7 +134,27 @@ def detect_kinds(root: str | Path) -> list[str]:
         kinds.append("terraform")
     if (root / "cdk.json").exists():
         kinds.append("cdk")
+    if _cfn_templates(root):
+        kinds.append("cloudformation")
+    if (root / "Pulumi.yaml").exists() or (root / "Pulumi.yml").exists():
+        kinds.append("pulumi")
     return kinds
+
+
+_CFN_MARK = re.compile(r'AWSTemplateFormatVersion|^\s*"?Type"?\s*:\s*"?AWS::', re.MULTILINE)
+
+
+def _cfn_templates(root: Path) -> list[Path]:
+    """YAML/JSON files that are CloudFormation templates: a Resources section with an
+    AWS:: type, or AWSTemplateFormatVersion. CDK's cdk.out is skipped."""
+    out = []
+    for p in _iter_files(root, (".yaml", ".yml", ".json", ".template")):
+        if p.name.startswith(("Pulumi.", "cdk.", "package", "tsconfig")):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if "Resources" in txt and _CFN_MARK.search(txt):
+            out.append(p)
+    return out
 
 
 _TF_BLOCK = re.compile(r'^(resource|data|module|variable|locals)\b\s*("([^"]+)"\s*)?("([^"]+)"\s*)?\{',
@@ -331,12 +359,7 @@ def _locate_cdk_python(root: Path, names: list[str]) -> list[Located]:
         except SyntaxError:
             continue
         lines = src.splitlines()
-        stmts = {}
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr)):
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call):
-                        stmts.setdefault(id(sub), node)
+        stmts = _call_statements(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or len(node.args) < 2:
                 continue
@@ -354,6 +377,12 @@ def _locate_cdk_python(root: Path, names: list[str]) -> list[Located]:
                         how, score = f'{k}="{name}"', 4
                         break
                 else:
+                    for k in node.keywords:
+                        pat = _pattern(_fstring_parts(k.value) or []) if k.arg else None
+                        if pat and pat.match(name):
+                            how, score = f"{k.arg}={ast.unparse(k.value)}", 3
+                            break
+                if not score:
                     if norm(cid.value) == norm(name):
                         how, score = f'construct id "{cid.value}"', 2
                     elif norm(name) and norm(name) in norm(cid.value):
@@ -362,9 +391,334 @@ def _locate_cdk_python(root: Path, names: list[str]) -> list[Located]:
                     continue
                 stmt = stmts.get(id(node), node)
                 s, e = stmt.lineno, stmt.end_lineno or stmt.lineno
-                found.append(Located("cdk", f'{cid.value} ({func})', str(p.relative_to(root)), s, e,
-                                     "\n".join(lines[s - 1:e]), name, how, score * 10 - rank))
+                rel = str(p.relative_to(root))
+                found.append(Located("cdk", f'{cid.value} ({func})', rel, s, e,
+                                     "\n".join(lines[s - 1:e]), name, how, score * 10 - rank,
+                                     _py_related(rel, lines, tree, stmt, func)))
     return found
+
+
+def _pattern(parts: list[tuple[bool, str]]) -> re.Pattern | None:
+    """A name built from literal text and placeholders (an f-string, a !Sub) -> a regex
+    where each placeholder matches one or more characters. None when the literal part is
+    too small to say anything (fewer than 3 letters or digits)."""
+    lit = "".join(s for is_lit, s in parts if is_lit)
+    if len(re.sub(r"[^A-Za-z0-9]", "", lit)) < 3 or all(is_lit for is_lit, _ in parts):
+        return None
+    return re.compile("^" + "".join(re.escape(s) if is_lit else r".+?" for is_lit, s in parts) + "$")
+
+
+def _fstring_parts(node: ast.AST) -> list[tuple[bool, str]] | None:
+    if not isinstance(node, ast.JoinedStr):
+        return None
+    out = []
+    for v in node.values:
+        if isinstance(v, ast.Constant) and isinstance(v.value, str):
+            out.append((True, v.value))
+        else:
+            out.append((False, ""))
+    return out
+
+
+_SUB_VAR = re.compile(r"\$\{([^}!]+)\}")
+
+
+def _sub_parts(s: str) -> list[tuple[bool, str]]:
+    parts, i = [], 0
+    for m in _SUB_VAR.finditer(s):
+        parts.append((True, s[i:m.start()]))
+        parts.append((False, m.group(1)))
+        i = m.end()
+    parts.append((True, s[i:]))
+    return [x for x in parts if x[1] or not x[0]]
+
+
+# ── CloudFormation ────────────────────────────────────────────────────────────
+
+def _cfn_yaml_blocks(text: str, section: str = "Resources") -> list[dict]:
+    """Logical-id blocks under a top-level section of a YAML template, by indentation."""
+    lines = text.splitlines()
+    out, i = [], 0
+    while i < len(lines) and not re.match(rf"^{section}\s*:\s*(#.*)?$", lines[i]):
+        i += 1
+    i += 1
+    cur = None
+    indent = None
+    while i < len(lines):
+        ln = lines[i]
+        if ln.strip() and not ln.startswith((" ", "\t")) and not ln.lstrip().startswith("#"):
+            break  # next top-level section
+        m = re.match(r"^(\s+)([A-Za-z0-9]+)\s*:\s*(#.*)?$", ln)
+        if m and (indent is None or len(m.group(1)) == indent):
+            indent = len(m.group(1))
+            if cur:
+                out.append(cur)
+            cur = {"id": m.group(2), "start": i + 1, "end": i + 1}
+        elif cur and ln.strip():
+            cur["end"] = i + 1
+        i += 1
+    if cur:
+        out.append(cur)
+    for b in out:
+        b["text"] = "\n".join(lines[b["start"] - 1:b["end"]])
+        tm = re.search(r"^\s+Type\s*:\s*['\"]?([A-Za-z0-9:]+)", b["text"], re.MULTILINE)
+        b["rtype"] = tm.group(1) if tm else ""
+    return out
+
+
+def _cfn_json_blocks(text: str, section: str = "Resources") -> list[dict]:
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return []
+    out = []
+    pos = text.find(f'"{section}"')
+    for lid, body in (doc.get(section) or {}).items():
+        if pos < 0:
+            break
+        m = re.compile(rf'"{re.escape(lid)}"\s*:\s*\{{').search(text, pos)
+        if not m:
+            continue
+        depth, j, in_str = 1, m.end(), False
+        while j < len(text) and depth:
+            c = text[j]
+            if in_str:
+                if c == "\\":
+                    j += 1
+                elif c == '"':
+                    in_str = False
+            elif c == '"':
+                in_str = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            j += 1
+        out.append({"id": lid, "start": text.count("\n", 0, m.start()) + 1, "end": text.count("\n", 0, j) + 1,
+                    "text": text[m.start():j], "rtype": (body or {}).get("Type", "") if isinstance(body, dict) else ""})
+    return out
+
+
+def _cfn_blocks(p: Path, text: str, section: str = "Resources") -> list[dict]:
+    blocks = _cfn_json_blocks(text, section) if text.lstrip().startswith("{") else _cfn_yaml_blocks(text, section)
+    for b in blocks:
+        b["file"] = p
+    return blocks
+
+
+def _cfn_strings(text: str) -> list[str]:
+    """Scalar strings in a block's text: YAML values and JSON strings, quotes stripped."""
+    out = re.findall(r'"((?:[^"\\]|\\.)*)"', text)
+    out += [m.strip().strip("'\"") for m in re.findall(r":[ \t]+(?:!Sub[ \t]+)?([^\s{\[#|>][^#\n]*)$", text, re.MULTILINE)]
+    out += [m.strip().strip("'\"") for m in re.findall(r"^[ \t]*-[ \t]+(?:!Sub[ \t]+)?([^\s{\[#][^#\n]*)$", text, re.MULTILINE)]
+    return [s for s in out if s]
+
+
+def _cfn_physical_map() -> dict[str, str]:
+    """Physical id -> logical id from the deployed stack, when CLOUDCTL_CFN_STACK names
+    it and credentials allow. Read-only (DescribeStackResources). {} otherwise."""
+    stack = os.environ.get("CLOUDCTL_CFN_STACK", "").strip()
+    if not stack:
+        return {}
+    try:
+        import boto3  # noqa: PLC0415
+        region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
+        cf = boto3.client("cloudformation", region_name=region)
+        res = cf.describe_stack_resources(StackName=stack).get("StackResources") or []
+    except Exception:  # noqa: BLE001
+        return {}
+    return {r["PhysicalResourceId"]: r["LogicalResourceId"] for r in res if r.get("PhysicalResourceId")}
+
+
+def _cfn_refs(text: str) -> set[str]:
+    out = set(re.findall(r"!Ref\s+([A-Za-z0-9]+)", text))
+    out |= set(re.findall(r"!GetAtt\s+([A-Za-z0-9]+)\.", text))
+    out |= set(re.findall(r'"?Ref"?\s*:\s*"?([A-Za-z0-9]+)"?', text))
+    out |= set(re.findall(r'"?Fn::GetAtt"?\s*:\s*\[\s*"?([A-Za-z0-9]+)"?', text))
+    out |= set(re.findall(r"\$\{([A-Za-z0-9]+)(?:\.[A-Za-z0-9]+)?\}", text))
+    return out
+
+
+def _cfn_family(rtype: str) -> str:
+    return "::".join(rtype.split("::")[:2])
+
+
+def _locate_cloudformation(root: Path, names: list[str]) -> list[Located]:
+    phys = _cfn_physical_map()
+    found: list[Located] = []
+    for p in _cfn_templates(root):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        blocks = _cfn_blocks(p, text)
+        params = {b["id"]: b for b in _cfn_blocks(p, text, "Parameters")}
+        rel = str(p.relative_to(root))
+        for rank, name in enumerate(names):
+            norm = re.sub(r"[-_\s]", "", name).lower()
+            for b in blocks:
+                how, score = "", 0
+                strs = _cfn_strings(b["text"])
+                if phys.get(name) == b["id"]:
+                    how, score = "the deployed stack maps it to this logical id", 5
+                elif name in strs:
+                    how, score = f'a property is set to "{name}"', 4
+                else:
+                    for s in strs:
+                        pat = _pattern(_sub_parts(s)) if "${" in s else None
+                        if pat and pat.match(name):
+                            how, score = f'a property is built as "{s}"', 3
+                            break
+                    else:
+                        if b["id"].lower() == norm:
+                            how, score = "the logical id matches", 2
+                if not score:
+                    continue
+                related = []
+                refs = _cfn_refs(b["text"])
+                for pid in refs & params.keys():
+                    pb = params[pid]
+                    related.append({"file": rel, "start": pb["start"], "end": pb["end"], "text": pb["text"],
+                                    "address": f"Parameters.{pid}"})
+                fam = _cfn_family(b["rtype"])
+                for o in blocks:
+                    if o is b or _cfn_family(o["rtype"]) != fam or len(o["text"]) > _MAX_RELATED_CHARS:
+                        continue
+                    if b["id"] in _cfn_refs(o["text"]) or o["id"] in refs:
+                        related.append({"file": rel, "start": o["start"], "end": o["end"], "text": o["text"],
+                                        "address": f'{o["id"]} ({o["rtype"]})'})
+                    if len(related) >= _MAX_RELATED:
+                        break
+                found.append(Located("cloudformation", f'{b["id"]} ({b["rtype"]})', rel, b["start"], b["end"],
+                                     b["text"], name, how, score * 10 - rank, related))
+    return found
+
+
+# ── Pulumi (Python) ───────────────────────────────────────────────────────────
+
+def _pulumi_state(root: Path, name: str) -> dict[str, bool]:
+    """Pulumi's local file-backend state under the program: resource names whose
+    outputs have this name/id/arn (True exact, False ARN tail). Remote state is not read."""
+    hits: dict[str, bool] = {}
+    for sf in list(root.glob(".pulumi-state/.pulumi/stacks/**/*.json"))[:20]:
+        try:
+            st = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for r in ((st.get("checkpoint") or {}).get("latest") or {}).get("resources") or []:
+            if not r.get("custom"):
+                continue
+            o = r.get("outputs") or {}
+            vals = {str(o.get(k)) for k in ("name", "id", "arn", "bucket", "functionName", "tableName") if o.get(k)}
+            vals.add(str(r.get("id") or ""))
+            rname = str(r.get("urn", "")).rsplit("::", 1)[-1]
+            if name in vals:
+                hits[rname] = True
+            elif any(v.endswith(f":{name}") or v.endswith(f"/{name}") for v in vals):
+                hits.setdefault(rname, False)
+    return hits
+
+
+def _locate_pulumi_python(root: Path, names: list[str]) -> list[Located]:
+    found: list[Located] = []
+    state = {n: _pulumi_state(root, n) for n in names}
+    for p in _iter_files(root, (".py",)):
+        src = p.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        lines = src.splitlines()
+        stmts = _call_statements(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            func = ast.unparse(node.func)
+            last = func.rsplit(".", 1)[-1]
+            if "." not in func or not last[:1].isupper():
+                continue  # resources are module.Class(...) calls
+            rn = node.args[0]
+            if isinstance(rn, ast.Constant) and isinstance(rn.value, str):
+                rname, rpat = rn.value, None
+            elif isinstance(rn, ast.JoinedStr):
+                rname, rpat = ast.unparse(rn), _pattern(_fstring_parts(rn) or [])
+            else:
+                continue
+            kw = [(k.arg, k.value) for k in node.keywords if k.arg]
+            for rank, name in enumerate(names):
+                how, score = "", 0
+                if state[name].get(rname):
+                    how, score = "Pulumi's state maps it to this resource", 5
+                else:
+                    for k, v in kw:
+                        if isinstance(v, ast.Constant) and v.value == name:
+                            how, score = f'{k}="{name}"', 4
+                            break
+                        pat = _pattern(_fstring_parts(v) or [])
+                        if pat and pat.match(name):
+                            how, score = f"{k}={ast.unparse(v)}", 3
+                            break
+                    else:
+                        if rname == name or (rpat and rpat.match(name)):
+                            how, score = f'resource name "{rname}"', 2
+                        elif rname in state[name]:
+                            how, score = "Pulumi's state has a value ending in it at this resource", 2
+                if not score:
+                    continue
+                stmt = stmts.get(id(node), node)
+                s, e = stmt.lineno, stmt.end_lineno or stmt.lineno
+                rel = str(p.relative_to(root))
+                found.append(Located("pulumi", f"{rname} ({func})", rel, s, e, "\n".join(lines[s - 1:e]),
+                                     name, how, score * 10 - rank, _py_related(rel, lines, tree, stmt, func)))
+    return found
+
+
+def _call_statements(tree: ast.AST) -> dict[int, ast.AST]:
+    stmts: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    stmts.setdefault(id(sub), node)
+    return stmts
+
+
+def _py_module(func: str) -> str:
+    """aws.iam.RolePolicy -> iam; iam.Role -> iam; lambda_.Function -> lambda."""
+    parts = func.split(".")
+    return parts[-2].rstrip("_").lower() if len(parts) >= 2 else ""
+
+
+def _py_related(rel: str, lines: list[str], tree: ast.AST, stmt: ast.AST, func: str) -> list[dict]:
+    """Statements in the same block and service module that use the located
+    resource's variable (a role's policies and grants) or that it uses (its role, its
+    policy). Structural only, like Terraform's related blocks."""
+    targets = {t.id for t in getattr(stmt, "targets", []) if isinstance(t, ast.Name)}
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        targets.add(stmt.target.id)
+    used = {n.id for n in ast.walk(stmt) if isinstance(n, ast.Name)} - targets
+    mod = _py_module(func)
+    out = []
+    body = next((n.body for n in ast.walk(tree) if isinstance(getattr(n, "body", None), list) and stmt in n.body),
+                getattr(tree, "body", []))  # the statement's own block (a CDK stack's __init__)
+    for s in body:
+        if s is stmt or not isinstance(s, (ast.Assign, ast.AnnAssign, ast.Expr)):
+            continue
+        calls = [c for c in ast.walk(s) if isinstance(c, ast.Call)]
+        if not calls:
+            continue
+        names_in = {n.id for n in ast.walk(s) if isinstance(n, ast.Name)}
+        defines = {t.id for t in getattr(s, "targets", []) if isinstance(t, ast.Name)}
+        mods = {_py_module(ast.unparse(c.func)) for c in calls}
+        grant = any(ast.unparse(c.func).rsplit(".", 1)[-1].startswith(("grant", "add_to_", "attach"))
+                    for c in calls)
+        if (targets & names_in and (mod in mods or grant)) or (defines & used and mod in mods):
+            s0, e0 = s.lineno, s.end_lineno or s.lineno
+            if sum(len(x) for x in lines[s0 - 1:e0]) > _MAX_RELATED_CHARS:
+                continue
+            addr = ast.unparse(calls[0].func)
+            out.append({"file": rel, "start": s0, "end": e0, "text": "\n".join(lines[s0 - 1:e0]),
+                        "address": f"line {s0} ({addr})"})
+        if len(out) >= _MAX_RELATED:
+            break
+    return out
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/*\-]{2,}")
@@ -387,10 +741,13 @@ def _evidence_tokens(diagnosis: dict, exclude: set[str]) -> set[str]:
 
 
 def _type_words(addr: str) -> list[str]:
-    """aws_lambda_function.api -> ["lambda", "function"]; CDK "X (dynamodb.Table)" -> ["dynamodb", "table"]."""
+    """aws_lambda_function.api -> ["lambda", "function"]; CDK "X (dynamodb.Table)" -> ["dynamodb", "table"];
+    "X (AWS::Lambda::Function)" and Pulumi "x (aws.lambda_.Function)" -> ["lambda", "function"]."""
     if "(" in addr:
-        t = addr.split("(")[-1].rstrip(")").replace(".", "_").lower()
-        return [w for w in t.split("_") if w]
+        t = addr.split("(")[-1].rstrip(")").replace("::", "_").replace(".", "_")
+        t = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", t).lower()   # TaskDefinition -> task_definition
+        words = [w for w in t.split("_") if w]
+        return words[1:] if len(words) > 2 and words[0] == "aws" else words
     return addr.split(".")[0].split("_")[1:]
 
 
@@ -459,6 +816,10 @@ def locate(root: str | Path, names: list[str], diagnosis: dict | None = None) ->
         hits += _locate_terraform(root, names)
     if "cdk" in kinds:
         hits += _locate_cdk_python(root, names)
+    if "cloudformation" in kinds:
+        hits += _locate_cloudformation(root, names)
+    if "pulumi" in kinds:
+        hits += _locate_pulumi_python(root, names)
     if not hits:
         return [], kinds
     best = max(h.score for h in hits)
@@ -615,6 +976,7 @@ def _check(root: Path, kind: str, changed: dict[str, tuple[str, str]],
     if os.environ.get("CLOUDCTL_IAC_FIX_CHECK", "1") == "0":
         return {"status": "not_run", "detail": "checks turned off (CLOUDCTL_IAC_FIX_CHECK=0)"}
     fallback: list[list[str]] = []
+    ok_mask = 0
     if kind == "terraform":
         tf = os.environ.get("CLOUDCTL_TERRAFORM_BIN") or shutil.which("terraform")
         if not tf:
@@ -629,6 +991,23 @@ def _check(root: Path, kind: str, changed: dict[str, tuple[str, str]],
             cmds[0] = init + [f"-plugin-dir={installed}"]
             fallback = init
         label = "terraform validate"
+    elif kind == "cloudformation":
+        lint = os.environ.get("CLOUDCTL_CFN_LINT_BIN") or shutil.which("cfn-lint")
+        if not lint:
+            return {"status": "not_run", "detail": "cfn-lint not found on PATH; the edited template was not checked"}
+        # cfn-lint's exit code is a bit mask: 2 = errors, 4 = warnings, 8 = informational.
+        cmds = [[lint, "--format", "parseable", "--", *sorted(changed)]]
+        label, ok_mask = "cfn-lint", 2
+    elif kind == "pulumi":
+        py = os.environ.get("CLOUDCTL_PULUMI_PYTHON") or _python_with_pulumi()
+        if not py:
+            bad = _syntax_errors(changed)
+            if bad:
+                return {"status": "failed", "detail": "the edited Pulumi program has a syntax error: " + bad}
+            return {"status": "not_run", "detail": "pulumi (the Python SDK) is not importable; only the edited "
+                                                    "files' Python syntax was checked"}
+        cmds = [[py, "-I", str(Path(__file__).with_name("pulumi_check.py")), "."] + _pulumi_placeholders(root)]
+        label = "Pulumi program run under Pulumi's mocks"
     else:
         cdk = os.environ.get("CLOUDCTL_CDK_BIN") or shutil.which("cdk")
         if cdk:
@@ -674,12 +1053,48 @@ def _check(root: Path, kind: str, changed: dict[str, tuple[str, str]],
                     return {"status": "not_run", "detail": f"{attempt[0]} not found"}
                 except subprocess.TimeoutExpired:
                     return {"status": "not_run", "detail": f"{label} timed out"}
-                if r.returncode == 0:
+                if r.returncode == 0 or (ok_mask and not r.returncode & ok_mask):
                     break
-            if r is not None and r.returncode != 0:
+            if r is not None and r.returncode != 0 and not (ok_mask and not r.returncode & ok_mask):
                 return {"status": "failed", "detail": f"{label} failed: "
                         + (r.stderr or r.stdout).strip()[-800:]}
     return {"status": "passed", "detail": f"{label} passed on a temporary copy"}
+
+
+def _python_with_pulumi() -> str | None:
+    import sys  # noqa: PLC0415
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", "import pulumi, sys; print(sys.executable)"],
+                           capture_output=True, text=True, timeout=60)  # nosec B603 - fixed argv
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return sys.executable if r.returncode == 0 else None
+
+
+def _syntax_errors(changed: dict[str, tuple[str, str]]) -> str:
+    for f, (_, after) in changed.items():
+        if f.endswith(".py"):
+            try:
+                ast.parse(after)
+            except SyntaxError as exc:
+                return f"{f}:{exc.lineno}: {exc.msg}"
+    return ""
+
+
+def _pulumi_placeholders(root: Path) -> list[str]:
+    """key=value for config the program requires but Pulumi.yaml gives no default
+    (the stack file normally sets them): a placeholder so the program can run."""
+    out = []
+    try:
+        import yaml  # noqa: PLC0415
+        proj = yaml.safe_load((root / "Pulumi.yaml").read_text(encoding="utf-8")) or {}
+    except Exception:  # noqa: BLE001
+        return out
+    for key, spec in (proj.get("config") or {}).items():
+        if isinstance(spec, dict) and "default" not in spec and "value" not in spec:
+            kind = str(spec.get("type", "string"))
+            out.append(f"{key}={'1' if kind in ('integer', 'number') else 'true' if kind == 'boolean' else 'cctl-check'}")
+    return out
 
 
 # ── entry point ───────────────────────────────────────────────────────────────
@@ -690,7 +1105,8 @@ def suggest_fix(diagnosis: dict, iac_root: str, client=None, model_id: str | Non
     """Read-only IaC fix suggestion for a diagnosis. Never raises; never writes
     to iac_root. Result keys:
       status   suggested | not_found | ambiguous | no_edit | error | no_iac
-      verified True only when terraform validate / cdk synth passed
+      verified True only when terraform validate / cdk synth / cfn-lint / the
+               Pulumi mock run passed
       resource, file, lines, matched, how, diff, summary, check, detail
     """
     root = Path(iac_root).expanduser().resolve()
@@ -704,7 +1120,8 @@ def suggest_fix(diagnosis: dict, iac_root: str, client=None, model_id: str | Non
     base = {"iac_root": str(root), "searched_for": names[:8], "iac_kinds": kinds, "verified": False}
     if not kinds:
         return {**base, "status": "no_iac",
-                "detail": "no Terraform (.tf) files or cdk.json found under the IaC root"}
+                "detail": "no Terraform (.tf) files, cdk.json, CloudFormation template or Pulumi.yaml "
+                          "found under the IaC root"}
     if not hits:
         return {**base, "status": "not_found",
                 "detail": "none of the blamed resources were found in the IaC; no diff suggested"}
