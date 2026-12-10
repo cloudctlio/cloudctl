@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from cloudctl.debug.diff_first.changes import _value_keys
+from cloudctl.debug.diff_first.changes import _TAKES_AWAY, _value_keys
 from cloudctl.debug.diff_first.model import Candidate, Change, DriftItem, Symptom, to_dt
 from cloudctl.debug.diff_first.normalize import identifiers_in
 from cloudctl.debug.diff_first.topology import FLOW_TYPES, Topology, service_of_type, services_in
@@ -54,6 +54,7 @@ def build_candidates(drift: list[DriftItem], changes: list[Change], window_start
                       "after_metrics": c.status == "after_metrics",
                       "restores": c.restores and not drift_here,
                       "one_off": c.one_off and not drift_here, "route": c.route,
+                      "route_how": c.route_how,
                       "route_label": c.route_label, "route_confidence": c.route_confidence,
                       "fix_direction": c.fix_direction, "route_evidence": c.route_evidence}))
     for d in drift:
@@ -102,6 +103,16 @@ def _settings(c: Candidate) -> dict:
         return {}
     from cloudctl.debug.diff_first.changes import _value_keys
     return _value_keys(params)
+
+
+def _cloud_ran_it(c: Candidate) -> bool:
+    """True for a call a cloud service made on its own (an event rule, a
+    scheduler, a service invoking another) that takes nothing away and left no
+    difference from what is declared. Any cloud: the route comes from the
+    audit trail's caller evidence, not from the call's name."""
+    ev = c.evidence
+    return (ev.get("route_how") == "cloud_service" and not ev.get("drift")
+            and not str(ev.get("event", "")).startswith(_TAKES_AWAY))
 
 
 _OFF_WORDS = {"false", "disabled", "disabling", "inactive", "off", "paused", "stopped"}
@@ -242,7 +253,9 @@ def explain_all(symptoms: list[Symptom], cands: list[Candidate], topo: Topology)
     # and live state that differs from what's declared on something that moves
     # work. The metrics lag, so these are exactly what a fresh fault looks like.
     # An action that sets nothing (a purge, a restart) is not a configuration lead.
-    newer = [c for c in idle if c.evidence.get("after_metrics")
+    # So is a call the cloud made on its own (a rule or schedule starting a run)
+    # that left live config as declared: that is the system running, not a change.
+    newer = [c for c in idle if c.evidence.get("after_metrics") and not _cloud_ran_it(c)
              and (c.evidence.get("drift") or _settings(c) or str(c.evidence.get("event", "")).startswith("Delete"))]
     unplaced = [c for c in idle if "drift" in c.kind and c not in newer
                 and any(topo.type_of(k) in FLOW_TYPES for k in c.resource_key.split(",") if k)]
