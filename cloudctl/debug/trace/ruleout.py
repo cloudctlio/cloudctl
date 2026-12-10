@@ -123,11 +123,32 @@ def bind(resource: str, fm: FlowMap, names: dict[str, str] | None = None, event:
     names = names or {}
     if resource in fm.nodes:
         return resource
+    ev_words = set(_words(re.sub(r"^(Put|Update|Modify|Create|Delete|Attach|Detach|Set|Add|Remove|Authorize|"
+                                 r"Revoke|Replace|Associate|Disassociate|Enable|Disable|Register|Deregister)",
+                                 "", event or "")))
+    exact = []
     for part in [p.strip() for p in re.split(r",\s*", resource or "") if p.strip()]:
         if part in names:
-            return names[part]
-        if part in fm.nodes:
-            return part
+            exact.append(names[part])
+        elif part in fm.nodes:
+            exact.append(part)
+    if exact:
+        # A call that names several resources (UpdateService names the cluster and
+        # the service) belongs to the one whose type fits the call.
+        def tfit(n: str) -> int:
+            rt = (fm.rtypes.get(n, "") + " " + n).lower().replace("_", "").replace(".", "").replace(":", "")
+            return sum(1 for w in ev_words if w and w in rt)
+        return max(exact, key=tfit)
+    # Live names this source already knows for a node. A name that only fits the
+    # node's naming pattern but isn't its known live name is another resource
+    # (another deployment, an old copy): it isn't this node.
+    known: dict[str, set[str]] = {}
+    for live, addr in names.items():
+        known.setdefault(addr, set()).add(live)
+
+    def other_copy(addr: str, part: str) -> bool:
+        ks = known.get(addr)
+        return bool(ks) and not any(k == part or k in part or part in k for k in ks)
     ev = set(_words(re.sub(r"^(Put|Update|Modify|Create|Delete|Attach|Detach|Set|Add|Remove|Authorize|Revoke|"
                            r"Replace|Associate|Disassociate|Enable|Disable|Register|Deregister)", "", event or "")))
     ev -= {"20150331v2", "v2", "configuration", "rules"} if ev - {"configuration", "rules"} else set()
@@ -138,7 +159,10 @@ def bind(resource: str, fm: FlowMap, names: dict[str, str] | None = None, event:
 
     parts = [p.strip() for p in re.split(r",\s*", resource or "") if p.strip()]
     by_name = {(a, p) for p in parts for rx, a in (patterns if patterns is not None else declared_names(fm))
-               if rx.match(p)}
+               if rx.match(p) and not other_copy(a, p)}
+    if not by_name and any(rx.match(p) for p in parts for rx, _ in (
+            patterns if patterns is not None else declared_names(fm))):
+        return ""          # fits a naming pattern, but it's another copy of the resource
     if by_name:
         return max(by_name, key=lambda ap: (fit(ap[0]), len(ap[1])))[0]
     toks = set(_words(resource))
@@ -146,7 +170,7 @@ def bind(resource: str, fm: FlowMap, names: dict[str, str] | None = None, event:
     for n in fm.nodes:
         short = re.split(r"[./:]", n)[-1]
         sw = set(_words(short))
-        if not sw or not sw <= toks:
+        if not sw or not sw <= toks or any(other_copy(n, p) for p in parts):
             continue
         score = 10 * fit(n) + len(sw)
         if score > best_score:
@@ -173,6 +197,8 @@ def direction_of(ch: ChangeRecord, kind: str) -> str:
     ev = ch.event or ""
     if re.match(r"(Delete|Remove|Detach|Revoke|Disable|Stop|Deregister|Disassociate)", ev):
         return "turned_off" if re.match(r"(Disable|Stop)", ev) else "narrowed"
+    if b is None and re.match(r"Create[A-Z]", ev) and not re.match(r"Create\w*(Version|Alias)", ev):
+        return "created"           # the call made the resource; nothing it had was taken away
     if a is None and b is None:
         if re.match(r"(Create|Attach|Authorize|Add|Enable|Register|Associate)", ev):
             return "created"
@@ -263,7 +289,9 @@ def rule_out(cands: list[Candidate], fm: FlowMap, states: dict[str, HopState], b
         if lh and c.change.time and (_ts(c.change.time) or lh) < lh:
             c.status, c.reason = "eliminated", "made while the app was still healthy"
             continue
-        if c.direction == "created" and c.kind not in ("permission", "network"):
+        if c.direction == "created" and (c.kind not in ("permission", "network") or not any(
+                re.search(r"\bdeny\b", str(x.after or ""), re.I) for x in c.changes)):
+            # A new grant or a new allow rule only adds access; a new Deny can take it away.
             c.status, c.reason = "eliminated", "it created something new; that doesn't take away what was working"
             continue
         c.hops = sorted(h for h in fm.affected_hops(c.node) if h in states)

@@ -57,3 +57,36 @@ def test_security_group_change_affects_the_worker_service(tool):
     assert sg, f"{tool}: no security group"
     hops = set().union(*(fm.affected_hops(s) for s in sg))
     assert any(fm.nodes.get(h) == "compute" for h in hops), f"{tool}: {hops}"
+
+
+# ---- found live on Dec 10 (batch 1) ----------------------------------------
+
+def test_another_deployments_copy_does_not_bind_when_the_live_name_is_known():
+    """o07 blamed the DeleteFunction that tore down o01's stack: the name fits
+    the notifier's naming pattern, but it isn't this deployment's notifier."""
+    fm = from_source(TOOLS["terraform"] / "orders")
+    fn = next(n for n in fm.nodes if n.endswith("lambda_function.notifier"))
+    names = {"cctl-ev-o07-wq77-notifier": fn}
+    assert bind("cctl-ev-o01-zq36-notifier", fm, names, "DeleteFunction20150331", declared_names(fm)) != fn
+    assert bind("cctl-ev-o07-wq77-notifier", fm, names, "DeleteFunction20150331", declared_names(fm)) == fn
+
+
+def test_a_call_naming_cluster_and_service_binds_to_the_service():
+    """w05: UpdateService names both; the change is the service's desired count."""
+    fm = from_source(TOOLS["terraform"] / "worker")
+    svc = next(n for n in fm.nodes if n.endswith("ecs_service.worker"))
+    cl = next(n for n in fm.nodes if "ecs_cluster" in n)
+    names = {"cctl-ev-w05-x-cluster": cl, "cctl-ev-w05-x-worker": svc}
+    assert bind("cctl-ev-w05-x-cluster, cctl-ev-w05-x-worker", fm, names, "UpdateService",
+                declared_names(fm)) == svc
+
+
+def test_creating_a_resource_with_settings_is_created_not_lowered():
+    """p03 blamed CreateTable (the deploy itself) as a lowered capacity limit."""
+    from cloudctl.debug.trace.model import ChangeRecord
+    from cloudctl.debug.trace.ruleout import direction_of
+    ch = ChangeRecord(resource="t", setting="provisionedThroughput.readCapacityUnits", after=5,
+                      event="CreateTable", time="2026-12-10T18:34:47Z")
+    assert direction_of(ch, "capacity") == "created"
+    up = ChangeRecord(resource="f", setting="timeout", before=30, after=3, event="UpdateFunctionConfiguration")
+    assert direction_of(up, "timeout") == "lowered"
