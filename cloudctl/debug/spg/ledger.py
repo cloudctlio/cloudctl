@@ -127,6 +127,22 @@ def _hit(text: str, phrase: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){p}(?![a-z0-9])", text, re.I) is not None
 
 
+_UNIT = r"(?:\s?(?:s|ms|sec|secs|seconds?|minutes?|mi?b|gi?b))?"
+
+
+def _bound(sentence: str, num: str, words: list[str]) -> str | None:
+    """The word a bare number is written against in this sentence, if any:
+    'TCP-80 egress', 'port 80', '3s timeout', 'timeout=3'. A number on its own
+    says nothing about which setting it is, so it only counts this way."""
+    n = re.escape(num)
+    for w in words:
+        ww = re.escape(w) + r"s?"
+        if re.search(rf"(?<![\w.]){ww}[\s:=/_-]{{0,2}}{n}{_UNIT}(?![\w.])", sentence, re.I) or \
+           re.search(rf"(?<![\w.]){n}{_UNIT}[\s:=/_-]{{0,2}}{ww}(?![\w])", sentence, re.I):
+            return w
+    return None
+
+
 def link_text(text: str, deltas: list[Delta], rtypes: dict[str, str] | None = None) -> list[tuple[Delta, float, list[str], bool]]:
     """Score how strongly a diagnosis names each change. Returns (delta,
     score, reasons, called_harmless), best first. A value the change
@@ -160,6 +176,21 @@ def link_text(text: str, deltas: list[Delta], rtypes: dict[str, str] | None = No
         if nb and na and any(_hit(x, nb) and _hit(x, na) for x in sents if not _HARMLESS.search(x)):
             score += 3.0
             why.append(f"names the change {nb} -> {na}")
+        elif na and na != nb:
+            # The new number alone ("Only TCP-80 egress exists"), written
+            # against the setting or the kind of resource it belongs to.
+            words = [w for ph in _key_phrases(d.setting) for w in ph.split() if len(w) >= 4]
+            for r in d.resources or [d.address]:
+                words += _resource_words(r, (rtypes or {}).get(r, ""))[1]
+            words = list(dict.fromkeys(words))
+            for x in sents:
+                if _HARMLESS.search(x):
+                    continue
+                w = _bound(x, na, words)
+                if w:
+                    score += 2.5
+                    why.append(f"names the new value {na} with '{w}'")
+                    break
         if d.setting == "(resource)":
             _, tw = _resource_words(d.address, (rtypes or {}).get(d.address, ""))
             for w in tw:

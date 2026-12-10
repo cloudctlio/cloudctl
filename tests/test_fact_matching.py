@@ -44,3 +44,15 @@ def test_engine_reads_claims_moved_out_of_the_evidence():
     from cloudctl.commands.debug_cmd import _spg_text
     d = {"root_cause": "Egress is wrong.", "evidence": ["a"], "unverified_claims": ["Only TCP-80 egress exists"]}
     assert "TCP-80" in _spg_text(d)
+
+
+def test_new_number_alone_links_when_written_against_its_setting():
+    from cloudctl.debug.spg.ledger import Delta, link_text
+    d = Delta(address="aws_vpc_security_group_egress_rule.worker_https", setting="from_port",
+              before=443, after=80, introduced_by="commit")
+    score = lambda t: link_text(t, [d])[0][1]
+    assert score("Only TCP-80 egress exists on the worker group.") >= 2.0
+    assert score("Port 80 is the only one open.") >= 2.0
+    # a bare number next to an unrelated word says nothing about the setting
+    assert score("The queue held 80 messages.") < 2.0
+    assert score("Only TCP-80 egress exists, which is harmless.") < 2.0
