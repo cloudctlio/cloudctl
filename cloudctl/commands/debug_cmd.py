@@ -666,9 +666,20 @@ def debug_issue(
     ),
     engine: str = typer.Option(
         "agent", "--engine",
-        help="agent (default) or trace: the trace engine maps the request path from --iac-root, finds the "
+        help="agent (default), trace or combined. trace maps the request path from --iac-root, finds the "
              "first broken hop, rules changes out by what they could affect and proves the cause with "
-             "cctl's own checks. Read-only, no model calls, nothing to turn on in the account.",
+             "cctl's own checks. combined starts from the symptom's path, compares the IaC with its previous "
+             "version and the live config with the IaC, checks each changed value against what the path needs "
+             "and picks the fix by rule. Both are read-only, make no model calls and need nothing turned on.",
+    ),
+    baseline: Optional[str] = typer.Option(
+        None, "--baseline",
+        help="With --engine combined: the IaC's healthy version, a git revision or a directory "
+             "(default: the previous commit, HEAD~1). Also read from CLOUDCTL_SPG_BASELINE.",
+    ),
+    no_live: bool = typer.Option(
+        False, "--no-live",
+        help="With --engine combined: don't read the cloud; investigate from the IaC and its history only.",
     ),
     record: Optional[str] = typer.Option(
         None, "--record",
@@ -695,6 +706,14 @@ def debug_issue(
       cloudctl debug "checkout service degraded" --account my-profile
       cloudctl debug "something broke" --dry-run
     """
+    if engine == "combined":
+        import os as _os_cb  # noqa: PLC0415
+
+        from cloudctl.debug.combined.cli import run_from_cli as _run_combined  # noqa: PLC0415
+        _run_combined(issue, account, region, iac_root or _os_cb.environ.get("CLOUDCTL_IAC_ROOT"),
+                      baseline, json_out, console, live=not no_live)
+        return
+
     if engine == "trace":
         # The trace engine needs no stored config: it reads with the credentials in
         # the environment (or --account) and maps the app from --iac-root.
