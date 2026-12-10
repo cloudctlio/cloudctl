@@ -158,3 +158,14 @@ def test_replay_same_cause_with_and_without_telemetry(tmp_path, name):
         assert v.patch
     assert seen.confidence == "HIGH"
     assert any("telemetry backs it" in n for n in seen.notes) or plain.confidence == "HIGH"
+
+
+def test_drift_keys_map_to_flow_map_names_for_every_tool():
+    from cloudctl.debug.combined.cli import to_address
+    nodes = {"aws_lambda_function.worker", "WorkerFunction", "worker-https-egress"}
+    items = [{"resource_key": "k1", "resource_type": "aws_lambda_function", "resource_name": "worker"}]
+    assert to_address("k1", items, nodes) == "aws_lambda_function.worker"
+    assert to_address("cctl-ev-o04-stack/WorkerFunction", [], nodes) == "WorkerFunction"
+    assert to_address("urn:pulumi:dev::worker::aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule::"
+                      "worker-https-egress", [], nodes) == "worker-https-egress"
+    assert to_address("unknown/Thing", [], nodes) == "unknown/Thing"

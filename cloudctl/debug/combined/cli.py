@@ -31,20 +31,35 @@ def default_baseline(iac_root: str) -> tuple[str | None, str]:
         return None, f"git unavailable ({type(exc).__name__})"
 
 
-def live_drift(account: str | None, region: str | None, iac_root: str) -> tuple[list, list[str], str | None]:
+def to_address(key: str, items: list[dict], nodes) -> str:
+    """A drift item's resource key as the flow map names it, for any IaC tool:
+    Terraform type.name, a CloudFormation/CDK stack/LogicalId, a Pulumi URN."""
+    nodes = set(nodes or ())
+    if key in nodes:
+        return key
+    for it in items:
+        if it.get("resource_key") == key and it.get("resource_type", "").count("_") and it.get("resource_name"):
+            a = f"{it['resource_type']}.{it['resource_name']}"
+            if a in nodes or not nodes:
+                return a
+    for cand in (key.rsplit("::", 1)[-1], key.rsplit("/", 1)[-1], key.rsplit(".", 1)[-1]):
+        if cand in nodes:
+            return cand
+    return key
+
+
+def live_drift(account: str | None, region: str | None, iac_root: str, nodes=None
+               ) -> tuple[list, list[str], str | None]:
     """Live config vs the IaC, from today's drift step (diff_first). Returns
     (drift deltas, live resource names, the reason it couldn't be read or None)."""
-    from cloudctl.debug.diff_first.run import run_for_agent
-    from cloudctl.debug.spg.live import from_diff_first
+    from cloudctl.debug.diff_first.run import run_for_agent  # noqa: PLC0415
+    from cloudctl.debug.spg.live import from_diff_first  # noqa: PLC0415
     df = run_for_agent(account, region or "us-east-1", iac_root)
     if df.get("error"):
         return [], [], df["error"]
 
     def addr(key: str) -> str:
-        for it in df.get("drift") or []:
-            if it.get("resource_key") == key and it.get("resource_type", "").count("_") and it.get("resource_name"):
-                return f"{it['resource_type']}.{it['resource_name']}"
-        return key
+        return to_address(key, df.get("drift") or [], nodes)
     names = sorted({str(it.get("resource_name")) for it in df.get("drift") or [] if it.get("resource_name")})
     why = None if (df.get("drift_stats") or {}).get("compared") else (
         df.get("expected_unavailable") or None)
@@ -68,7 +83,7 @@ def run_from_cli(issue: str, account: str | None, region: str | None, iac_root: 
     drift, names = [], []
     if live:
         console.print("[dim]  reading the live config and comparing it with the IaC[/dim]")
-        drift, names, why = live_drift(account, region, iac_root)
+        drift, names, why = live_drift(account, region, iac_root, from_source(iac_root).nodes)
         if why:
             notes.append(f"live config not compared with the IaC: {why}")
     console.print(f"\n[bold]Investigating:[/bold] {issue}")

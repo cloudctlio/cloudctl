@@ -233,6 +233,13 @@ def trace_cmd(symptom: str, iac: Path, out_json: Path, record: Path) -> list[str
             "--json-out", str(out_json), "--record", str(record), "--verdict", "skip", symptom]
 
 
+def combined_cmd(symptom: str, iac: Path, baseline: Path, out_json: Path) -> list[str]:
+    """The combined engine (cloudctl debug --engine combined): no model calls, read-only.
+    The untouched app stands in for the IaC's previous git version."""
+    return [cctl_exe(), "debug", "--engine", "combined", "--region", REGION, "--iac-root", str(iac),
+            "--baseline", str(baseline), "--json-out", str(out_json), "--verdict", "skip", symptom]
+
+
 def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
     env = with_fix_check_terraform(env)
     t0 = time.time()
@@ -446,6 +453,23 @@ def record_one(f: catalog.Fault, a) -> None:
                                      tenv, d / "trace.log", min(a.cctl_timeout, 900))
             log(f"{f.id}: trace engine finished in {meta['trace']['wall_seconds']} s "
                 f"(exit {meta['trace']['exit_code']})")
+        if getattr(a, "with_combined", False):
+            cbase = d / "baseline"
+            if not cbase.exists():
+                catalog.copy_app(f.app, cbase, f.iac)
+            # Files the deploy tool itself wrote (CDK context, Pulumi stack config) aren't the fault.
+            edited = {e["file"] for ph in f.phases for e in ph.get("edits", [])}
+            for gen in [iac / "cdk.json", *iac.glob("Pulumi.*.yaml")]:
+                if gen.exists() and gen.name not in edited:
+                    shutil.copy2(gen, cbase / gen.name)
+            cenv = {k: v for k, v in env.items() if not k.startswith(("CLOUDCTL_RECORD", "CLOUDCTL_DIFF_FIRST",
+                                                                         "CLOUDCTL_SPG"))}
+            cenv["CLOUDCTL_DIFF_FIRST_RECORD"] = str((d / "combined-diff-first.json").resolve())
+            log(f"{f.id}: running the combined engine (log {d.name}/combined.log)")
+            meta["combined"] = run_cctl(combined_cmd(f.symptom, iac, cbase, d / "combined.json"),
+                                        cenv, d / "combined.log", min(a.cctl_timeout, 900))
+            log(f"{f.id}: combined engine finished in {meta['combined']['wall_seconds']} s "
+                f"(exit {meta['combined']['exit_code']})")
         log(f"{f.id}: running cctl (log {d.name}/live.log)")
         meta.update(run_cctl(cctl_cmd(f.symptom, iac, d / "live.json"), env, d / "live.log", a.cctl_timeout))
         if getattr(a, "with_trace", False):
@@ -455,6 +479,11 @@ def record_one(f: catalog.Fault, a) -> None:
             meta["trace_late"] = run_cctl(trace_cmd(f.symptom, iac, d / "trace-late.json",
                                                     d / "trace-late-record.json"),
                                           tenv, d / "trace-late.log", min(a.cctl_timeout, 900))
+        if getattr(a, "with_combined", False):
+            cenv["CLOUDCTL_DIFF_FIRST_RECORD"] = str((d / "combined-late-diff-first.json").resolve())
+            log(f"{f.id}: running the combined engine again (log {d.name}/combined-late.log)")
+            meta["combined_late"] = run_cctl(combined_cmd(f.symptom, iac, d / "baseline", d / "combined-late.json"),
+                                             cenv, d / "combined-late.log", min(a.cctl_timeout, 900))
         res = read_json(d / "live.json", {}) or {}
         meta["models"], meta["usage"] = res.get("_models"), res.get("_usage")
         log(f"{f.id}: cctl finished in {meta['wall_seconds']} s (exit {meta['exit_code']})")
@@ -500,7 +529,8 @@ def record_one(f: catalog.Fault, a) -> None:
         row = scorer.score_one(f.data, read_json(d / "live.json", {}), {**meta, "mode": "live"}, peers)
         write_json(d / "done.json", {"at": now_iso(), "verdict": row["verdict"], "classes": row["classes"]})
         log(f"{f.id}: live verdict {row['verdict']} {row['classes'] or ''}")
-    for name, key in (("trace", "trace"), ("trace-late", "trace_late")):
+    for name, key in (("trace", "trace"), ("trace-late", "trace_late"), ("combined", "combined"),
+                      ("combined-late", "combined_late")):
         if "error" in meta or "invalid" in meta or not (d / f"{name}.json").exists():
             continue
         peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
@@ -933,6 +963,9 @@ def cmd_preflight(a) -> None:
         h = subprocess.run([exe, "debug", "--help"], capture_output=True, text=True)
         if "--iac-root" not in (h.stdout or ""):
             log("WARNING: this cctl has no --iac-root")
+        if "combined" not in (h.stdout or ""):
+            log("WARNING: this cctl has no --engine combined (install feat/combined-investigation to use "
+                "--with-combined)")
         if "--engine" not in (h.stdout or ""):
             log("WARNING: this cctl has no --engine (install feat/trace-engine-eval to use --with-trace)")
     left = tagged_leftovers()
@@ -1091,6 +1124,8 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="record: leave the stack deployed (debugging)")
     ap.add_argument("--with-trace", action="store_true",
                     help="record: also run the trace engine (--engine trace) on the same incident, before today's agent")
+    ap.add_argument("--with-combined", action="store_true",
+                    help="record: also run the combined engine (--engine combined) before and after today's agent")
     ap.add_argument("--no-sweep", action="store_true")
     ap.add_argument("--no-guard", action="store_true", help="replay: don't block live AWS reads")
     ap.add_argument("--no-terraform", action="store_true", help="validate: skip terraform validate/fmt")
