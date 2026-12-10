@@ -1,0 +1,130 @@
+{
+ "fault": {
+  "id": "w02",
+  "app": "worker",
+  "iac": "terraform",
+  "edit": {
+   "file": "network.tf",
+   "before": "  from_port         = 443\n  to_port           = 443\n",
+   "after": "  from_port         = 80\n  to_port           = 80\n"
+  }
+ },
+ "provenance": {
+  "observations": "saved run (live.json evidence / live.meta.json), Dec 3 2026: last 'processed job' line 19:14:34Z and none after; NumberOfMessagesDeleted 49->0 while Sent held ~55; queue visible 39, DLQ 0, 4 tasks running (symptom_facts); no error lines.",
+  "changes": "saved run (live.json evidence / live.meta.json), Dec 3 2026: events, resources and times. Port values: the SG's live rule (TCP 80) is from the saved run; the 443 set at deploy: not saved by the old run; filled from the fault catalog IaC edit (CloudTrail records carry these fields)",
+  "config": "saved run (live.json evidence / live.meta.json), Dec 3 2026: the SG has exactly one egress rule, TCP 80-80 to 0.0.0.0/0"
+ },
+ "window": {},
+ "observations": {
+  "aws_sqs_queue.jobs": {
+   "metrics": {
+    "backlog_now": 39,
+    "in_now": 55,
+    "in_before": 55,
+    "dlq_now": 0,
+    "dlq_before": 0
+   },
+   "read": [
+    "queue attributes",
+    "NumberOfMessagesSent"
+   ]
+  },
+  "aws_ecs_service.worker": {
+   "lines": [
+    {
+     "time": "2026-12-03T19:14:34Z",
+     "text": "INFO processed job"
+    }
+   ],
+   "metrics": {
+    "running": 4,
+    "desired": 4,
+    "out_now": 0,
+    "out_before": 49,
+    "in_now": 55
+   },
+   "read": [
+    "service running count",
+    "recent log lines",
+    "NumberOfMessagesDeleted"
+   ]
+  }
+ },
+ "changes": [
+  {
+   "resource": "cctl-ev-w02-oghe-worker-sg",
+   "setting": "IpPermissionsEgress",
+   "event": "RevokeSecurityGroupEgress",
+   "time": "2026-12-03T19:08:26Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-w02-oghe-worker-sg",
+   "setting": "SecurityGroupRule.FromPort",
+   "after": 443,
+   "event": "AuthorizeSecurityGroupEgress",
+   "time": "2026-12-03T19:08:27Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-w02-oghe-worker-sg",
+   "setting": "SecurityGroupRule.ToPort",
+   "after": 443,
+   "event": "AuthorizeSecurityGroupEgress",
+   "time": "2026-12-03T19:08:27Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-w02-oghe-worker",
+   "setting": "",
+   "event": "CreateService",
+   "time": "2026-12-03T19:09:04Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-w02-oghe-worker-sg, subnet-0c65c42fc4a9d9e22",
+   "setting": "",
+   "event": "CreateNetworkInterface",
+   "time": "2026-12-03T19:10:04Z",
+   "route": "automation",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-w02-oghe-worker-sg",
+   "setting": "SecurityGroupRule.FromPort",
+   "after": 80,
+   "event": "ModifySecurityGroupRules",
+   "time": "2026-12-03T19:14:39Z",
+   "route": "iac",
+   "source": "audit_log",
+   "actor": "AWSReservedSSO_AdministratorAccess"
+  },
+  {
+   "resource": "cctl-ev-w02-oghe-worker-sg",
+   "setting": "SecurityGroupRule.ToPort",
+   "after": 80,
+   "event": "ModifySecurityGroupRules",
+   "time": "2026-12-03T19:14:39Z",
+   "route": "iac",
+   "source": "audit_log",
+   "actor": "AWSReservedSSO_AdministratorAccess"
+  }
+ ],
+ "policies": {},
+ "config": {
+  "aws_security_group.worker": {
+   "egress": [
+    {
+     "protocol": "tcp",
+     "from_port": 80,
+     "to_port": 80,
+     "cidr": "0.0.0.0/0"
+    }
+   ]
+  }
+ }
+}

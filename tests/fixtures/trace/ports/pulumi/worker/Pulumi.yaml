@@ -1,0 +1,17 @@
+name: cctl-ev-worker
+description: Worker app (cctl eval set), the same resources and names as e2e/evalset/apps/worker (Terraform).
+runtime:
+  name: python
+config:
+  prefix:
+    type: string
+    default: cctl-ev-worker
+  worker_count:
+    type: integer
+    default: 4
+  log_retention_days:
+    type: integer
+    default: 1
+  worker_image:
+    type: string
+    default: public.ecr.aws/aws-cli/aws-cli:2.22.35

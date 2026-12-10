@@ -1,0 +1,11 @@
+name: cctl-ev-pipeline
+description: Pipeline app (cctl eval set), the same resources and names as e2e/evalset/apps/pipeline (Terraform).
+runtime:
+  name: python
+config:
+  prefix:
+    type: string
+    default: cctl-ev-pipeline
+  log_retention_days:
+    type: integer
+    default: 1

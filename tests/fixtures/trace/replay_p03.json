@@ -1,0 +1,154 @@
+{
+ "fault": {
+  "id": "p03",
+  "app": "pipeline",
+  "iac": "terraform",
+  "edit": {
+   "file": "lambda.tf",
+   "before": "  timeout          = 30\n",
+   "after": "  timeout          = 3\n"
+  }
+ },
+ "provenance": {
+  "observations": "saved run (live.json evidence / live.meta.json), Dec 3 2026: REPORT line at 17:50:24Z with Duration 3000.00 ms Status: timeout; successful runs 997 ms and 1364 ms; 9 FAILED executions Sandbox.Timedout 'Task timed out after 3.00 seconds'; validate Errors 0, p99 247 ms vs 10 s timeout; enrich timeout 3.",
+  "changes": "saved run (live.json evidence / live.meta.json), Dec 3 2026: UpdateFunctionConfiguration 17:47:24Z timeout 3 'down from CreateFunction value of 30'; SSM max-records modified 11:42:19Z (value 100); StartExecution calls by events.amazonaws.com. CreateFunction time wasn't saved."
+ },
+ "window": {},
+ "observations": {
+  "aws_lambda_function.enrich": {
+   "lines": [
+    {
+     "time": "2026-12-03T17:50:24Z",
+     "text": "REPORT RequestId: 5e1c Duration: 3000.00 ms Billed Duration: 3000 ms Memory Size: 128 MB Max Memory Used: 61 MB Status: timeout"
+    }
+   ],
+   "metrics": {
+    "durations_ms": [
+     997,
+     1364,
+     3000
+    ],
+    "timeout_s": 3
+   },
+   "config": {
+    "timeout": 3
+   },
+   "read": [
+    "recent log lines",
+    "REPORT lines",
+    "function configuration"
+   ]
+  },
+  "aws_sfn_state_machine.pipeline": {
+   "lines": [
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    },
+    {
+     "text": "Execution FAILED: errorType=Sandbox.Timedout errorMessage='Task timed out after 3.00 seconds'",
+     "source": "executions"
+    }
+   ],
+   "read": [
+    "failed executions"
+   ]
+  },
+  "aws_lambda_function.validate": {
+   "metrics": {
+    "errors_now": 0,
+    "errors_before": 0,
+    "durations_ms": [
+     247
+    ],
+    "timeout_s": 10
+   },
+   "read": [
+    "Errors",
+    "Duration"
+   ]
+  }
+ },
+ "changes": [
+  {
+   "resource": "cctl-ev-p03-mz13-enrich",
+   "setting": "Timeout",
+   "after": 30,
+   "event": "CreateFunction20150331",
+   "time": null,
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "/cctl-ev-p03-mz13/max-records",
+   "setting": "Value",
+   "after": "100",
+   "event": "PutParameter",
+   "time": "2026-12-03T11:42:19Z",
+   "route": "unknown",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-p03-mz13-pipeline",
+   "setting": "",
+   "event": "StartExecution",
+   "time": "2026-12-03T17:46:51Z",
+   "route": "automation",
+   "source": "audit_log",
+   "actor": "events.amazonaws.com"
+  },
+  {
+   "resource": "cctl-ev-p03-mz13-enrich",
+   "setting": "Timeout",
+   "after": 3,
+   "event": "UpdateFunctionConfiguration20150331v2",
+   "time": "2026-12-03T17:47:24Z",
+   "route": "iac",
+   "source": "audit_log",
+   "actor": "AWSReservedSSO_AdministratorAccess"
+  },
+  {
+   "resource": "cctl-ev-p03-mz13-pipeline",
+   "setting": "",
+   "event": "StartExecution",
+   "time": "2026-12-03T17:47:51Z",
+   "route": "automation",
+   "source": "audit_log",
+   "actor": "events.amazonaws.com"
+  }
+ ],
+ "policies": {},
+ "config": {
+  "aws_lambda_function.enrich": {
+   "timeout": 3
+  }
+ }
+}

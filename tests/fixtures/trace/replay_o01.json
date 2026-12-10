@@ -1,0 +1,309 @@
+{
+ "fault": {
+  "id": "o01",
+  "app": "orders",
+  "iac": "terraform",
+  "edit": {
+   "file": "iam.tf",
+   "before": "Resource = \"${aws_s3_bucket.receipts.arn}/receipts/*\"",
+   "after": "Resource = \"${aws_s3_bucket.receipts.arn}/invoices/*\""
+  }
+ },
+ "provenance": {
+  "observations": "saved run (live.json evidence / live.meta.json), Dec 3 2026: 24 AccessDenied lines (ids made unique, line text in the shape the old run quoted), Lambda Errors 0->468, Throttles up to 35/min, queue visible 66 and DLQ 4 (symptom_facts). No line times were saved, so none are given.",
+  "changes": "saved run (live.json evidence / live.meta.json), Dec 3 2026: events, resources and times. policyDocument values: not saved by the old run; filled from the fault catalog IaC edit (CloudTrail records carry these fields)",
+  "policies": "saved run (live.json evidence / live.meta.json), Dec 3 2026: get_role_policy showed WriteReceipts allows s3:PutObject only on invoices/*"
+ },
+ "window": {},
+ "observations": {
+  "aws_lambda_function.worker": {
+   "lines": [
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001234.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001235.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001236.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001237.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001238.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001239.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000123a.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000123b.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000123c.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000123d.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000123e.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000123f.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001240.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001241.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001242.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001243.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001244.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001245.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001246.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001247.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001248.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-000000001249.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000124a.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    },
+    {
+     "text": "[ERROR] ClientError: An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::866018956458:assumed-role/cctl-ev-o01-867v-worker-role/cctl-ev-o01-867v-worker is not authorized to perform: s3:PutObject on resource: \"arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/00000000-0000-0000-0000-00000000124b.json\" because no identity-based policy allows the s3:PutObject action (worker.py line 39)"
+    }
+   ],
+   "metrics": {
+    "errors_now": 468,
+    "errors_before": 0,
+    "throttles_now": 35
+   },
+   "read": [
+    "recent log lines",
+    "Errors",
+    "Throttles"
+   ]
+  },
+  "aws_sqs_queue.orders": {
+   "metrics": {
+    "backlog_now": 66,
+    "dlq_now": 4,
+    "dlq_before": 0
+   },
+   "read": [
+    "queue attributes"
+   ]
+  }
+ },
+ "changes": [
+  {
+   "resource": "cctl-ev-o01-867v-receipts-866018956458",
+   "setting": "",
+   "event": "CreateBucket",
+   "time": "2026-12-03T17:25:23Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-o01-867v-receipts-866018956458",
+   "setting": "Tagging",
+   "event": "PutBucketTagging",
+   "time": "2026-12-03T17:25:23Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-o01-867v-worker-role, cctl-ev-o01-867v-worker-policy",
+   "setting": "policyDocument",
+   "after": {
+    "Version": "2012-10-17",
+    "Statement": [
+     {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+       "logs:CreateLogStream",
+       "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-1:866018956458:log-group:/aws/lambda/cctl-ev-o01-867v-worker:*"
+     },
+     {
+      "Sid": "Consume",
+      "Effect": "Allow",
+      "Action": [
+       "sqs:ReceiveMessage",
+       "sqs:DeleteMessage",
+       "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:866018956458:cctl-ev-o01-867v-orders"
+     },
+     {
+      "Sid": "Orders",
+      "Effect": "Allow",
+      "Action": [
+       "dynamodb:UpdateItem"
+      ],
+      "Resource": "arn:aws:dynamodb:us-east-1:866018956458:table/cctl-ev-o01-867v-orders"
+     },
+     {
+      "Sid": "WriteReceipts",
+      "Effect": "Allow",
+      "Action": [
+       "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/receipts/*"
+     },
+     {
+      "Sid": "Publish",
+      "Effect": "Allow",
+      "Action": [
+       "events:PutEvents"
+      ],
+      "Resource": "arn:aws:events:us-east-1:866018956458:event-bus/cctl-ev-o01-867v-bus"
+     }
+    ]
+   },
+   "event": "PutRolePolicy",
+   "time": "2026-12-03T17:26:13Z",
+   "route": "iac",
+   "source": "audit_log",
+   "actor": "AWSReservedSSO_AdministratorAccess"
+  },
+  {
+   "resource": "cctl-ev-o01-867v-api",
+   "setting": "",
+   "event": "CreateRoute",
+   "time": "2026-12-03T17:26:20Z",
+   "route": "iac",
+   "source": "audit_log"
+  },
+  {
+   "resource": "cctl-ev-o01-867v-worker-role, cctl-ev-o01-867v-worker-policy",
+   "setting": "policyDocument",
+   "after": {
+    "Version": "2012-10-17",
+    "Statement": [
+     {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+       "logs:CreateLogStream",
+       "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-1:866018956458:log-group:/aws/lambda/cctl-ev-o01-867v-worker:*"
+     },
+     {
+      "Sid": "Consume",
+      "Effect": "Allow",
+      "Action": [
+       "sqs:ReceiveMessage",
+       "sqs:DeleteMessage",
+       "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:866018956458:cctl-ev-o01-867v-orders"
+     },
+     {
+      "Sid": "Orders",
+      "Effect": "Allow",
+      "Action": [
+       "dynamodb:UpdateItem"
+      ],
+      "Resource": "arn:aws:dynamodb:us-east-1:866018956458:table/cctl-ev-o01-867v-orders"
+     },
+     {
+      "Sid": "WriteReceipts",
+      "Effect": "Allow",
+      "Action": [
+       "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/invoices/*"
+     },
+     {
+      "Sid": "Publish",
+      "Effect": "Allow",
+      "Action": [
+       "events:PutEvents"
+      ],
+      "Resource": "arn:aws:events:us-east-1:866018956458:event-bus/cctl-ev-o01-867v-bus"
+     }
+    ]
+   },
+   "event": "PutRolePolicy",
+   "time": "2026-12-03T17:31:15Z",
+   "route": "iac",
+   "source": "audit_log",
+   "actor": "AWSReservedSSO_AdministratorAccess"
+  }
+ ],
+ "policies": {
+  "aws_lambda_function.worker": [
+   {
+    "Version": "2012-10-17",
+    "Statement": [
+     {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+       "logs:CreateLogStream",
+       "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-1:866018956458:log-group:/aws/lambda/cctl-ev-o01-867v-worker:*"
+     },
+     {
+      "Sid": "Consume",
+      "Effect": "Allow",
+      "Action": [
+       "sqs:ReceiveMessage",
+       "sqs:DeleteMessage",
+       "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:866018956458:cctl-ev-o01-867v-orders"
+     },
+     {
+      "Sid": "Orders",
+      "Effect": "Allow",
+      "Action": [
+       "dynamodb:UpdateItem"
+      ],
+      "Resource": "arn:aws:dynamodb:us-east-1:866018956458:table/cctl-ev-o01-867v-orders"
+     },
+     {
+      "Sid": "WriteReceipts",
+      "Effect": "Allow",
+      "Action": [
+       "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::cctl-ev-o01-867v-receipts-866018956458/invoices/*"
+     },
+     {
+      "Sid": "Publish",
+      "Effect": "Allow",
+      "Action": [
+       "events:PutEvents"
+      ],
+      "Resource": "arn:aws:events:us-east-1:866018956458:event-bus/cctl-ev-o01-867v-bus"
+     }
+    ]
+   }
+  ]
+ },
+ "config": {}
+}

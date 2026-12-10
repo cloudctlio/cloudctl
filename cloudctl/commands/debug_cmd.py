@@ -664,6 +664,20 @@ def debug_issue(
              "table. For automated grading (tests/harness/scorer.py) — the "
              "rendered table is lossy, the raw JSON is the actual grading input.",
     ),
+    engine: str = typer.Option(
+        "agent", "--engine",
+        help="agent (default) or trace: the trace engine maps the request path from --iac-root, finds the "
+             "first broken hop, rules changes out by what they could affect and proves the cause with "
+             "cctl's own checks. Read-only, no model calls, nothing to turn on in the account.",
+    ),
+    record: Optional[str] = typer.Option(
+        None, "--record",
+        help="With --engine trace: save everything that was read to this JSON file, to replay it later.",
+    ),
+    replay: Optional[str] = typer.Option(
+        None, "--replay",
+        help="With --engine trace: run on a file saved with --record instead of reading the cloud.",
+    ),
     reproduce: bool = typer.Option(
         False, "--reproduce",
         help="Opt in to ACTIVE REPRODUCTION: allow the agent to propose bounded, "
@@ -682,6 +696,13 @@ def debug_issue(
       cloudctl debug "something broke" --dry-run
     """
     cfg = require_init()
+
+    if engine == "trace":
+        import os as _os_tr  # noqa: PLC0415
+        from cloudctl.debug.trace.cli import run_from_cli  # noqa: PLC0415
+        run_from_cli(issue, cloud, account, region, iac_root or _os_tr.environ.get("CLOUDCTL_IAC_ROOT"),
+                     json_out, record, replay, console, cfg)
+        return
 
     if agent:
         import time as _time  # noqa: PLC0415
