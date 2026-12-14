@@ -374,7 +374,9 @@ Resources:
                 status: { S: DONE }
                 count: { N.$: "States.Format('{}', $.count)" }
                 total: { N.$: "States.Format('{}', $.total)" }
-            ResultPath: null
+            # CloudFormation rejects null in a Definition, so keep the item's
+            # result under its own key; Notify still reads key, count, total.
+            ResultPath: $.saveResult
             Catch:
               - { ErrorEquals: [States.ALL], ResultPath: $.error, Next: MarkFailed }
             Next: Notify
@@ -394,7 +396,7 @@ Resources:
                 file_key: { S.$: $.key }
                 status: { S: FAILED }
                 error: { S.$: $.error.Error }
-            ResultPath: null
+            ResultPath: $.markResult
             Next: Failed
           Failed:
             Type: Fail

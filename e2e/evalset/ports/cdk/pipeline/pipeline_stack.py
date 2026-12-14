@@ -267,7 +267,7 @@ class PipelineStack(Stack):
                                 "total": {"N.$": "States.Format('{}', $.total)"},
                             },
                         },
-                        "ResultPath": None,
+                        "ResultPath": "$.saveResult",  # CloudFormation rejects null in a Definition
                         "Catch": TO_FAILED,
                         "Next": "Notify",
                     },
@@ -291,7 +291,7 @@ class PipelineStack(Stack):
                                 "error": {"S.$": "$.error.Error"},
                             },
                         },
-                        "ResultPath": None,
+                        "ResultPath": "$.markResult",
                         "Next": "Failed",
                     },
                     "Failed": {"Type": "Fail", "Error": "PipelineFailed", "Cause": "a step failed; see the results table"},
