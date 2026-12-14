@@ -992,6 +992,81 @@ def cmd_replay(a) -> None:
     cmd_score(argparse.Namespace(split=a.split, mode="replay", keep_low_fidelity=False))
 
 
+OFFLINE_AWS_ENV = {
+    # No account can be reached: any AWS call the engine makes fails instead of reading live.
+    "AWS_ACCESS_KEY_ID": "offline-rescore", "AWS_SECRET_ACCESS_KEY": "offline-rescore",
+    "AWS_EC2_METADATA_DISABLED": "true", "AWS_CONFIG_FILE": os.devnull,
+    "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+}
+
+
+def rescore_env(d: Path) -> tuple[dict, str | None]:
+    """The combined engine's env for an offline re-score of a saved run: the live
+    config comes only from the run's own drift record (diff-first.json, saved while
+    today's agent ran), and no AWS credentials are present. Returns (env, note)."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CLOUDCTL_RECORD", "CLOUDCTL_DIFF_FIRST", "CLOUDCTL_SPG", "CLOUDCTL_REPLAY", "AWS_"))}
+    env.update(OFFLINE_AWS_ENV)
+    env["AWS_REGION"] = REGION
+    rec = d / "diff-first.json"
+    if rec.exists():
+        env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str(rec.resolve())
+        return env, None
+    env["CLOUDCTL_DIFF_FIRST"] = "0"
+    return env, "no saved live-config record (diff-first.json): IaC compared with its baseline only"
+
+
+def rescore_combined_one(f: catalog.Fault, a) -> dict:
+    """Run the combined engine offline on one saved run and score it like the live ones."""
+    d = fdir(f.id)
+    row = {"id": f.id, "iac": f.iac, "agent": (read_json(d / "done.json", {}) or {}).get("verdict", "-")}
+    for name in ("trace", "trace-late", "combined", "combined-late"):
+        row[name] = (read_json(d / f"{name}.done.json", {}) or {}).get("verdict", "-")
+    bad = baseline_invalid(f.id)
+    if bad or not (d / "snapshot").exists():
+        row["rescore"], row["note"] = "skipped", bad or "no snapshot/ (the injected IaC) in the run"
+        return row
+    wd = d / "rescore-combined"
+    if wd.exists():
+        shutil.rmtree(wd)
+    iac, base = wd / "iac", wd / "baseline"
+    shutil.copytree(d / "snapshot", iac)
+    catalog.copy_app(f.app, base, f.iac)
+    edited = {e["file"] for ph in f.phases for e in ph.get("edits", [])}
+    for gen in [iac / "cdk.json", *iac.glob("Pulumi.*.yaml")]:
+        if gen.exists() and gen.name not in edited:
+            shutil.copy2(gen, base / gen.name)
+    env, note = rescore_env(d)
+    out = wd / "combined.json"
+    meta = run_cctl(combined_cmd(f.symptom, iac, base, out), env, wd / "combined.log", min(a.cctl_timeout, 900))
+    if not out.exists():
+        row["rescore"], row["note"] = "error", f"exit {meta.get('exit_code')}; see {wd.name}/combined.log"
+        return row
+    peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
+    live_meta = read_json(d / "live.meta.json", {}) or {}
+    trow = scorer.score_one(f.data, read_json(out, {}),
+                            {**live_meta, **meta, "mode": "live", "engine": "combined-rescore"}, peers)
+    write_json(d / "combined-rescore.done.json", {"at": now_iso(), "verdict": trow["verdict"],
+                                                  "classes": trow["classes"], "note": note, "row": trow})
+    row["rescore"], row["classes"], row["note"] = trow["verdict"], trow["classes"], note
+    row["seconds"] = meta.get("wall_seconds")
+    return row
+
+
+def cmd_rescore_combined(a) -> None:
+    """Re-score saved runs with the combined engine, offline: no AWS, no model calls.
+    Needs each run's snapshot/ and, for faults changed by hand, its diff-first.json."""
+    fs = [f for f in select(a) if (fdir(f.id) / "live.meta.json").exists()]
+    if not fs:
+        sys.exit(f"no saved runs under {RUNS} for that selection")
+    rows = [rescore_combined_one(f, a) for f in fs]
+    write_json(RUNS / "rescore-combined.json", {"at": now_iso(), "rows": rows})
+    print(f"{'id':4} {'agent':8} {'trace':8} {'trace-late':10} {'combined(rescore)':18} classes / note")
+    for r in rows:
+        print(f"{r['id']:4} {r['agent']:8} {r['trace']:8} {r['trace-late']:10} {r['rescore']:18} "
+              f"{r.get('classes') or ''} {r.get('note') or ''}")
+
+
 def cmd_models(a) -> None:
     """Model swap: replay the same recordings with each model in --models."""
     models = modelswap.parse_models(a.models)
@@ -1113,7 +1188,7 @@ def cmd_status(a) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["list", "validate", "emulate", "preflight", "record", "replay", "score", "teardown", "status",
-                                        "cost", "models", "compare"])
+                                        "cost", "models", "compare", "rescore-combined"])
     ap.add_argument("ids", nargs="*", help="fault ids (default: all in the selection)")
     ap.add_argument("--app", action="append", choices=["orders", "worker", "pipeline"])
     ap.add_argument("--split", choices=["tune", "holdout"])
@@ -1158,7 +1233,8 @@ def main() -> int:
         return cmd_emulate(a)
     {"list": cmd_list, "preflight": cmd_preflight, "record": cmd_record, "replay": cmd_replay,
      "score": cmd_score, "teardown": cmd_teardown, "status": cmd_status,
-     "cost": cmd_cost, "models": cmd_models, "compare": cmd_compare}[a.command](a)
+     "cost": cmd_cost, "models": cmd_models, "compare": cmd_compare,
+     "rescore-combined": cmd_rescore_combined}[a.command](a)
     return 0
 
 
