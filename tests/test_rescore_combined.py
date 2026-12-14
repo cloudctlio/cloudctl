@@ -19,7 +19,8 @@ def ev(tmp_path, monkeypatch):
     monkeypatch.setenv("AWS_PROFILE", "real-profile")
     monkeypatch.setenv("CLOUDCTL_DIFF_FIRST_RECORD", "x.json")
     import importlib
-    import evalset  # noqa: PLC0415
+
+    import evalset
     evalset = importlib.reload(evalset)
     return evalset
 
