@@ -25,6 +25,7 @@ class LiveSource(Protocol):
     def metrics(self, queries: list[dict], start: datetime, end: datetime, period: int) -> dict: ...
     def stack_resources(self, stack: str) -> list[dict]: ...
     def stack_drifts(self, stack: str, detect: bool = False) -> list[dict]: ...
+    def stack_parameters(self, stack: str) -> dict: ...
     def config_history(self, resource: Resource, at: str | None) -> dict | None: ...
 
 
@@ -94,6 +95,9 @@ class RecordedLive:
     def stack_drifts(self, stack: str, detect: bool = False) -> list[dict]:
         return ((self.data.get("stacks") or {}).get(stack) or {}).get("drifts") or []
 
+    def stack_parameters(self, stack: str) -> dict:
+        return ((self.data.get("stacks") or {}).get(stack) or {}).get("parameters") or {}
+
     def config_history(self, resource: Resource, at: str | None) -> dict | None:
         return self._lookup("config_history", resource)
 
@@ -154,21 +158,41 @@ class AwsLive:
         return datetime.now(timezone.utc)
 
     # config ---------------------------------------------------------------
+    def _describe_schema(self, type_name: str) -> Any:
+        """Read-only registry lookup of a type's schema (for its primary identifier)."""
+        return self._c("cloudformation").describe_type(Type="RESOURCE", TypeName=type_name).get("Schema")
+
     def read(self, resource: Resource) -> dict | None:
+        """Cloud Control GetResource, named by the type's own primary identifier
+        (see identity.py), so compound-id types (ECS service, API routes) are read
+        like any other. Identifiers that aren't built from the full primary id are
+        tried too, but only a full one may conclude the resource is gone."""
         from botocore.exceptions import ClientError
-        ident = _cc_identifier(resource)
-        if not ident or not resource.type.startswith("AWS::"):
+
+        from cloudctl.debug.diff_first.identity import identifier_candidates, primary_id
+        if not resource.type.startswith("AWS::"):
             return None
-        try:
-            resp = self._c("cloudcontrol").get_resource(TypeName=resource.type, Identifier=ident)
-            return json.loads((resp.get("ResourceDescription") or {}).get("Properties") or "{}")
-        except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code", "")
-            if code in ("ResourceNotFoundException", "NotFound"):
-                return NOT_FOUND
-            return self._native_read(resource)
-        except Exception:  # noqa: BLE001
-            return self._native_read(resource)
+        props = primary_id(resource.type, self._describe_schema)
+        cands = identifier_candidates(resource, props, _cc_identifier(resource))
+        gone = False
+        for ident, complete in cands:
+            try:
+                resp = self._c("cloudcontrol").get_resource(TypeName=resource.type, Identifier=ident)
+                return json.loads((resp.get("ResourceDescription") or {}).get("Properties") or "{}")
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code in ("ResourceNotFoundException", "NotFound"):
+                    gone = gone or complete
+                    continue
+                if code in ("UnsupportedActionException", "TypeNotFoundException", "AccessDeniedException"):
+                    break                  # no other identifier will help
+                continue                   # ValidationException, InvalidRequest...: try the next spelling
+            except Exception:  # noqa: BLE001
+                break
+        native = self._native_read(resource)
+        if native is None and gone:
+            return NOT_FOUND
+        return native
 
     def _native_read(self, r: Resource) -> dict | None:
         """Fallback for types/identifiers Cloud Control can't read."""
@@ -275,6 +299,15 @@ class AwsLive:
         return cfn.describe_stack_resource_drifts(StackName=stack).get("StackResourceDrifts", [])
 
     # AWS Config -----------------------------------------------------------
+    def stack_parameters(self, stack: str) -> dict:
+        """The deployed stack's parameter values (DescribeStacks), so a template
+        setting given as ``!Ref WorkerCount`` compares with what was deployed.
+        Hidden (NoEcho) values are left out."""
+        stacks = self._c("cloudformation").describe_stacks(StackName=stack).get("Stacks") or []
+        params = (stacks[0].get("Parameters") if stacks else None) or []
+        return {p["ParameterKey"]: p.get("ResolvedValue", p.get("ParameterValue"))
+                for p in params if p.get("ParameterKey") and p.get("ParameterValue") != "****"}
+
     def config_history(self, resource: Resource, at: str | None) -> dict | None:
         from botocore.exceptions import ClientError
         kw = dict(resourceType=resource.type, resourceId=resource.physical_id or resource.name, limit=1)

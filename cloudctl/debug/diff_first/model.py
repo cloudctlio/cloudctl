@@ -50,6 +50,10 @@ class Resource:
     config: dict = field(default_factory=dict)
     source: str = ""          # terraform | cloudformation | cdk | pulumi | baseline | live
     source_type: str = ""     # the IaC's own type name (aws_lambda_function, ...)
+    # CloudFormation/CDK properties whose value is a Ref/GetAtt to another
+    # resource in the same stack, resolved to that resource's deployed id. Only
+    # used to name the resource to the cloud (compound identifiers), never compared.
+    refs: dict = field(default_factory=dict)
 
     def tokens(self) -> set[str]:
         """Identifiers by which this resource can be recognised in other data

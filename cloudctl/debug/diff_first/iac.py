@@ -251,6 +251,58 @@ def _looks_like_template(data: Any) -> bool:
         isinstance(v, dict) and str(v.get("Type", "")).startswith("AWS::") for v in res.values())
 
 
+def _stack_parameters(stack: str, live: Any, st: ExpectedState) -> dict:
+    if live is None or not hasattr(live, "stack_parameters"):
+        return {}
+    try:
+        return dict(live.stack_parameters(stack) or {})
+    except Exception as exc:  # noqa: BLE001
+        st.notes.append(f"stack {stack}: deployed parameter values unavailable ({type(exc).__name__}), so "
+                        "settings given as template parameters aren't compared")
+        return {}
+
+
+def _with_parameters(value: Any, params: dict) -> Any:
+    """``{"Ref": "WorkerCount"}`` -> the deployed value of that parameter, anywhere
+    in a resource's properties. Only parameters: a Ref to another resource stays
+    as it is (and isn't compared), because what the Ref returns (a name) and what
+    the API reports (often an ARN) differ by type."""
+    if not params:
+        return value
+    if isinstance(value, dict):
+        if len(value) == 1 and "Ref" in value and isinstance(value["Ref"], str) and value["Ref"] in params:
+            return params[value["Ref"]]
+        return {k: _with_parameters(v, params) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_with_parameters(v, params) for v in value]
+    return value
+
+
+def _resolve_refs(stack: str, st: ExpectedState, physical: dict[str, dict]) -> None:
+    """Top-level properties that point at another resource of the same stack
+    (``Cluster: !Ref Cluster``, ``ApiId: !Ref HttpApi``, ``!GetAtt Fn.Arn``) get
+    that resource's deployed id in ``Resource.refs``, so a compound cloud
+    identifier (ServiceArn|Cluster, ApiId|RouteId) can be built. Parameters and
+    unresolvable references are left out."""
+    phys = {lid: (row or {}).get("PhysicalResourceId", "") for lid, row in physical.items()}
+    for key, r in st.resources.items():
+        if not key.startswith(f"{stack}/") or not isinstance(r.config, dict):
+            continue
+        for prop, v in r.config.items():
+            if not (isinstance(v, dict) and len(v) == 1):
+                continue
+            (fn, arg), = v.items()
+            if fn == "Ref" and isinstance(arg, str) and phys.get(arg):
+                r.refs[prop] = phys[arg]
+            elif fn == "Fn::GetAtt":
+                target, _, attr = (arg.partition(".") if isinstance(arg, str)
+                                   else (str(arg[0]), ".", str(arg[1])) if isinstance(arg, list) and len(arg) == 2
+                                   else ("", "", ""))
+                p = phys.get(target, "")
+                if p and ((attr == "Arn" and p.startswith("arn:")) or attr.endswith(("Id", "Name"))):
+                    r.refs[prop] = p
+
+
 class CloudFormationAdapter(IaCAdapter):
     """Plain CloudFormation templates and CDK apps (synthesised to cdk.out)."""
 
@@ -318,13 +370,14 @@ class CloudFormationAdapter(IaCAdapter):
                         physical[row.get("LogicalResourceId", "")] = row
                 except Exception as exc:  # noqa: BLE001
                     st.notes.append(f"stack {stack}: could not list deployed resources ({exc})")
+            params = _stack_parameters(stack, live, st)
             for logical, body in (data.get("Resources") or {}).items():
                 if not isinstance(body, dict):
                     continue
                 cfn_type = str(body.get("Type", ""))
                 if not cfn_type.startswith("AWS::") or cfn_type == "AWS::CDK::Metadata":
                     continue
-                props = body.get("Properties") or {}
+                props = _with_parameters(body.get("Properties") or {}, params)
                 phys = physical.get(logical, {}).get("PhysicalResourceId", "")
                 name = own_name(cfn_type, props)
                 if not name:
@@ -335,6 +388,7 @@ class CloudFormationAdapter(IaCAdapter):
                     config=props, source="cdk" if is_cdk else "cloudformation",
                     source_type=cfn_type,
                 )
+            _resolve_refs(stack, st, physical)
             if live is not None:
                 st.drift.extend(self._stack_drift(stack, live, st))
         st.notes.append(f"{st.kind} templates: {', '.join(s for s, _ in templates)} "

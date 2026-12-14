@@ -13,7 +13,7 @@ from typing import Any
 from cloudctl.debug.diff_first.iac import ExpectedState
 from cloudctl.debug.diff_first.live import NOT_FOUND
 from cloudctl.debug.diff_first.model import DriftItem
-from cloudctl.debug.diff_first.normalize import ATTACHMENT_TYPES, diff_configs, is_observer
+from cloudctl.debug.diff_first.normalize import ATTACHMENT_TYPES, compare_configs, is_observer
 from cloudctl.debug.diff_first.topology import FLOW_TYPES
 
 
@@ -26,7 +26,9 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
         d.observer = is_observer(d.resource_type)
     already = {d.resource_key for d in items}
     stats = {"compared": 0, "unreadable": 0, "skipped_budget": 0, "tool_drift": len(items),
-             "observers_compared": 0, "observers_skipped_budget": 0, "compared_keys": []}
+             "observers_compared": 0, "observers_skipped_budget": 0, "compared_keys": [],
+             "unreadable_keys": [], "settings_declared": 0, "settings_compared": 0,
+             "settings_not_compared": {}}
     # Read the resources that can change behaviour first; observers last, so a
     # tight budget still covers everything that can cause an outage.
     order = sorted(expected.resources.values(), key=lambda r: (
@@ -39,6 +41,7 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
             continue
         if (deadline is not None and time.monotonic() > deadline) or reads >= max_reads:
             stats["skipped_budget"] += 1
+            stats["unreadable_keys"].append(r.key)
             stats["observers_skipped_budget"] += int(obs)
             continue
         reads += 1
@@ -48,6 +51,7 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
             cfg = None
         if cfg is None:
             stats["unreadable"] += 1
+            stats["unreadable_keys"].append(r.key)
             continue
         configs[r.key] = cfg
         if cfg is NOT_FOUND or (isinstance(cfg, dict) and cfg.get("__not_found__")):
@@ -57,7 +61,11 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
         stats["compared"] += 1
         stats["observers_compared"] += int(obs)
         stats["compared_keys"].append(r.key)
-        fields = diff_configs(r.config, cfg)
+        fields, cov = compare_configs(r.config, cfg)
+        stats["settings_declared"] += cov["declared"]
+        stats["settings_compared"] += cov["compared"]
+        if cov["not_compared"] and not obs:
+            stats["settings_not_compared"][r.key] = cov["not_compared"][:25]
         if fields:
             items.append(DriftItem(r.key, r.type, r.label(), fields,
                                    source=f"{expected.kind} vs live", observer=obs))

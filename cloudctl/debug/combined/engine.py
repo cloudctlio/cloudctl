@@ -79,6 +79,7 @@ class Verdict:
     patch: str = ""
     elapsed_s: float = 0.0
     tools: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)   # IaC resources whose live config wasn't read
 
 
 # ---- changes ----------------------------------------------------------------------
@@ -301,7 +302,8 @@ def make_fixes(causes: list[Cause], adapters, old_files, new_files) -> str:
 # ---- the whole pass -----------------------------------------------------------------
 def investigate(iac_root: str | Path, symptom: str, baseline=None, drift: list | None = None,
                 events: list | None = None, live_names: list[str] | None = None,
-                observations: dict | None = None, progress=None) -> Verdict:
+                observations: dict | None = None, progress=None,
+                unread: list[str] | None = None) -> Verdict:
     t0 = time.monotonic()
     say = progress or (lambda _m: None)
     root = Path(iac_root)
@@ -319,6 +321,11 @@ def investigate(iac_root: str | Path, symptom: str, baseline=None, drift: list |
         v.missing.append("no previous version of the IaC to compare with, so IaC changes aren't in view")
     if drift is None:
         v.missing.append("no live config read, so hand changes aren't in view")
+    elif unread:
+        shown = ", ".join(sorted(unread)[:5]) + (f" and {len(unread) - 5} more" if len(unread) > 5 else "")
+        v.missing.insert(0, f"live config of {len(unread)} resource(s) couldn't be read ({shown}), so hand "
+                            "changes to them aren't in view")
+        v.unread = sorted(unread)
     if not deltas:
         v.notes.append("nothing differs from the previous IaC or from the live config")
         v.elapsed_s = round(time.monotonic() - t0, 2)

@@ -83,8 +83,14 @@ def to_result(v: Verdict, rtypes: dict | None = None) -> dict:
         }
         res["root_cause_evidence"] = [c.need.why for c in v.causes] + [x for c in v.causes for x in c.confirmed]
     elif v.status == "no_changes":
-        res["root_cause"] = ("No change found: the IaC matches its previous version and the live config matches the "
-                             "IaC, so this isn't a configuration change." + _missing_tail(v))
+        if v.unread:
+            res["root_cause"] = ("No change found in what could be read: the IaC matches its previous version and the "
+                                 "live config that was read matches the IaC, but the live config of "
+                                 f"{', '.join(v.unread[:5])} couldn't be read, so a hand change there isn't ruled "
+                                 "out." + _missing_tail(v))
+        else:
+            res["root_cause"] = ("No change found: the IaC matches its previous version and the live config matches "
+                                 "the IaC, so this isn't a configuration change." + _missing_tail(v))
         res["remediation_steps"] = []
         res["iac_fix"] = {"status": "none", "diff": "", "source": "combined"}
     else:

@@ -381,33 +381,129 @@ def _empty(v: Any) -> bool:
 def _same_name(key: str, a: Any, b: Any) -> bool:
     """A name field where one side is the short name and the other the full
     resource path: Terraform keeps ``orders-api``, Cloud Run returns
-    ``projects/p/locations/l/services/orders-api``."""
+    ``projects/p/locations/l/services/orders-api``. Only name/id fields: any
+    other value that merely ends the same way may be another project's
+    resource, so it still counts as a change."""
     if key.split(".")[-1] not in ("name", "id") or not (isinstance(a, str) and isinstance(b, str)):
         return False
     short, long_ = sorted((a.strip("/").lower(), b.strip("/").lower()), key=len)
     return bool(short) and "/" not in short and long_.endswith("/" + short)
 
 
-def diff_configs(expected: dict, live: dict, max_fields: int = 20) -> list[dict]:
-    """Field-level differences on keys BOTH sides know. Keys only one side has
-    are skipped: Terraform state carries computed attributes and live APIs
-    return defaults, and neither is a sign of drift on its own."""
+def _same_switch(a: Any, b: Any) -> bool:
+    """``assign_public_ip = true`` (Terraform) vs ``AssignPublicIp: ENABLED`` (API)."""
+    for x, y in ((a, b), (b, a)):
+        if isinstance(x, bool) and isinstance(y, str) and y.lower() in _STATE_WORDS:
+            return _STATE_WORDS[y.lower()] == x
+    return False
+
+
+# Unit words IaC tools and APIs add to the same setting's name:
+# visibility_timeout_seconds / VisibilityTimeout, message_retention_seconds /
+# MessageRetentionPeriod, memory_size / MemorySize stay as they are.
+_UNIT_SUFFIX = re.compile(r"(inseconds|seconds|secs|period|inminutes|minutes|mins|inhours|hours|indays|days)$")
+
+
+def _stem(path: str) -> str:
+    head, _, last = path.rpartition(".")
+    last = _UNIT_SUFFIX.sub("", last) or last
+    return f"{head}.{last}" if head else last
+
+
+def _drop_one(path: str) -> list[str]:
+    parts = path.split(".")
+    return [".".join(parts[:i] + parts[i + 1:]) for i in range(1, len(parts) - 1)]
+
+
+def align_keys(e: dict[str, Any], lv: dict[str, Any]) -> dict[str, str]:
+    """Pair a declared setting with the live setting that is the same thing under
+    another spelling, when exactly one candidate fits: a unit word in the name
+    (``..._seconds`` / ``...Period``), or one wrapper level only one side has
+    (Terraform's ``network_configuration.subnets`` vs the API's
+    ``NetworkConfiguration.AwsvpcConfiguration.Subnets``). Returns
+    {expected path: live path}. Anything ambiguous stays unpaired."""
+    pairs: dict[str, str] = {}
+    e_only = [k for k in e if k not in lv]
+    l_only = [k for k in lv if k not in e]
+    taken: set[str] = set()
+    for k in e_only:
+        hits = [q for q in l_only if q not in taken and _stem(q) == _stem(k) and q != k]
+        if len(hits) != 1:
+            hits = [q for q in l_only if q not in taken and (k in _drop_one(q) or q in _drop_one(k))]
+        if len(hits) == 1:
+            pairs[k] = hits[0]
+            taken.add(hits[0])
+    return pairs
+
+
+def compare_configs(expected: dict, live: dict, max_fields: int = 20) -> tuple[list[dict], dict]:
+    """Every setting the IaC declares, compared with the live config.
+
+    Declared settings are matched to live ones by normalised name, then by
+    ``align_keys`` for the spellings that differ. What the cloud fills in or
+    renames doesn't count as drift: keys only the live side has (defaults,
+    computed attributes) are never compared; empty values on either side are
+    skipped; a short name equals the full path the cloud expands it to (name
+    and id fields only); JSON
+    strings, number/string/boolean spellings, Enabled/State words (also as
+    true/false vs ENABLED/DISABLED) and one-item lists compare by meaning (``canon_value``, ``loose_equal``); and volatile
+    metadata (ARNs, ids, timestamps, hashes, tags) is dropped (``VOLATILE_KEYS``).
+
+    A declared text entry that is gone live (an environment variable removed by
+    hand) is drift when its map is still there, other entries of it matched and
+    the live map has nothing the IaC doesn't declare.
+    Returns (differences, coverage) where coverage says how many declared
+    settings were compared and which ones had no live counterpart."""
     e = _alias(flatten(expected))
     lv = _alias(flatten(live))
-    # Compare enabled once; the State word only stands in for it.
     if "enabled" in e and "enabled" in lv:
         e.pop("state", None)
         lv.pop("state", None)
+    pairs = {k: k for k in e if k in lv}
+    pairs.update(align_keys(e, lv))
     out: list[dict] = []
-    for k in sorted(set(e) & set(lv)):
-        ev, lv_ = e[k], lv[k]
+    compared = 0
+    for k in sorted(pairs):
+        ev, lv_ = e[k], lv[pairs[k]]
         if _empty(ev) and _empty(lv_):
             continue
-        if ev != lv_ and not loose_equal(ev, lv_) and not _same_name(k, ev, lv_):
+        compared += 1
+        if (ev != lv_ and not loose_equal(ev, lv_) and not _same_name(k, ev, lv_)
+                and not _same_switch(ev, lv_)) and len(out) < max_fields:
             out.append({"field": k, "expected": ev, "live": lv_})
-            if len(out) >= max_fields:
-                break
-    return out
+    matched_parents: dict[str, int] = {}
+    for k in pairs:
+        if "." in k:
+            parent = k.rsplit(".", 1)[0]
+            matched_parents[parent] = matched_parents.get(parent, 0) + 1
+    live_matched = set(pairs.values())
+    # A parent counts as the same map on both sides when every live entry under
+    # it matched a declared one (nothing the cloud added there) and one did.
+    live_children: dict[str, list[str]] = {}
+    for k in lv:
+        if "." in k:
+            live_children.setdefault(k.rsplit(".", 1)[0], []).append(k)
+    same_map = {p for p, kids in live_children.items()
+                if matched_parents.get(p, 0) >= 1 and all(c in live_matched for c in kids)}
+    unmatched: list[str] = []
+    for k in sorted(set(e) - set(pairs)):
+        if _empty(e[k]):
+            continue
+        parent = k.rsplit(".", 1)[0] if "." in k else ""
+        # Only text entries (environment variables, parameters): a missing number
+        # or switch is usually a default the API leaves out.
+        if parent in same_map and isinstance(e[k], str) and len(out) < max_fields:
+            out.append({"field": k, "expected": e[k], "live": None})
+            compared += 1
+            continue
+        unmatched.append(k)
+    return out, {"declared": compared + len(unmatched), "compared": compared, "not_compared": unmatched}
+
+
+def diff_configs(expected: dict, live: dict, max_fields: int = 20) -> list[dict]:
+    """Field-level differences between the declared and the live config (see
+    ``compare_configs``)."""
+    return compare_configs(expected, live, max_fields)[0]
 
 
 # ── Identifier helpers ───────────────────────────────────────────────────────

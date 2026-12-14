@@ -48,10 +48,11 @@ def to_address(key: str, items: list[dict], nodes) -> str:
     return key
 
 
-def live_drift(account: str | None, region: str | None, iac_root: str, nodes=None
+def live_drift(account: str | None, region: str | None, iac_root: str, nodes=None, unread: list | None = None
                ) -> tuple[list, list[str], str | None]:
     """Live config vs the IaC, from today's drift step (diff_first). Returns
-    (drift deltas, live resource names, the reason it couldn't be read or None)."""
+    (drift deltas, live resource names, the reason it couldn't be read or None).
+    IaC resources whose live config couldn't be read are appended to ``unread``."""
     from cloudctl.debug.diff_first.run import run_for_agent  # noqa: PLC0415
     from cloudctl.debug.spg.live import from_diff_first  # noqa: PLC0415
     df = run_for_agent(account, region or "us-east-1", iac_root)
@@ -60,8 +61,11 @@ def live_drift(account: str | None, region: str | None, iac_root: str, nodes=Non
 
     def addr(key: str) -> str:
         return to_address(key, df.get("drift") or [], nodes)
+    stats = df.get("drift_stats") or {}
+    if unread is not None:
+        unread.extend(addr(k) for k in stats.get("unreadable_keys") or [])
     names = sorted({str(it.get("resource_name")) for it in df.get("drift") or [] if it.get("resource_name")})
-    why = None if (df.get("drift_stats") or {}).get("compared") else (
+    why = None if stats.get("compared") else (
         df.get("expected_unavailable") or None)
     return from_diff_first(df.get("drift") or [], addr), names, why
 
@@ -80,15 +84,15 @@ def run_from_cli(issue: str, account: str | None, region: str | None, iac_root: 
     if not baseline:
         baseline, why = default_baseline(iac_root)
         notes.append(why)
-    drift, names = [], []
+    drift, names, unread = [], [], []
     if live:
         console.print("[dim]  reading the live config and comparing it with the IaC[/dim]")
-        drift, names, why = live_drift(account, region, iac_root, from_source(iac_root).nodes)
+        drift, names, why = live_drift(account, region, iac_root, from_source(iac_root).nodes, unread)
         if why:
             notes.append(f"live config not compared with the IaC: {why}")
     console.print(f"\n[bold]Investigating:[/bold] {issue}")
     v = investigate(iac_root, issue, baseline=baseline, drift=drift, live_names=names or None,
-                    progress=lambda m: console.print(f"[dim]  {m}[/dim]"))
+                    progress=lambda m: console.print(f"[dim]  {m}[/dim]"), unread=unread or None)
     res = to_result(v, from_source(iac_root).rtypes)
     res.setdefault("notes", []).extend(notes)
     render(res, console)

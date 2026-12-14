@@ -83,6 +83,11 @@ class RecordingLive:
         self.data["stacks"].setdefault(stack, {})["drifts"] = rows
         return rows
 
+    def stack_parameters(self, stack):
+        got = self.inner.stack_parameters(stack) if hasattr(self.inner, "stack_parameters") else {}
+        self.data["stacks"].setdefault(stack, {})["parameters"] = got
+        return got
+
     def config_history(self, resource, at):
         cfg = self.inner.config_history(resource, at)
         if cfg is not None:
