@@ -93,6 +93,24 @@ def diff_lines(diff: str) -> tuple[str, str]:
     return removed, added
 
 
+def fix_matches(fix: dict, removed: str, added: str) -> bool:
+    """One way to fix the fault: every list it gives must match (removal in the removed lines,
+    addition in the added lines); a list it doesn't give asks nothing."""
+    rm_ok = (not fix.get("fix_remove_any")) or _any(fix["fix_remove_any"], removed)
+    add_ok = (not fix.get("fix_add_any")) or _any(fix["fix_add_any"], added)
+    return rm_ok and add_ok
+
+
+def optional_fix_ok(gt: dict, f: dict, diff: str, wrong: bool, fix_res: str = "") -> bool:
+    """For a fault with no IaC change (expect_no_iac_change) whose ground truth also sets
+    iac_change_optional: the proposed edit is one of the fair ones in optional_fix_any. Matched
+    against the whole diff (context lines and hunk headers included) and the fix's resource,
+    because a capacity change is often a bare number ("default = 8") under a named variable.
+    Loose on purpose: it can't tell more capacity from less; the cause must still be right."""
+    return bool(gt.get("iac_change_optional") and diff.strip() and f.get("optional_fix_any")
+                and _any(f["optional_fix_any"], diff + "\n" + (fix_res or "")) and not wrong)
+
+
 def _names_fault(sentence: str, groups: list[str]) -> bool:
     return all(_rx(g).search(sentence) for g in groups)
 
@@ -270,10 +288,13 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
         if drift:
             fix_ok = not removed.strip()          # nothing to change; adding a guard is fine
             res_ok = res_ok or not diff
+            if not fix_ok and optional_fix_ok(gt, f, diff, wrong, fix_res):
+                # A traffic burst or new input: more capacity, or the missing catalog row, is a fair fix too.
+                fix_ok = res_ok = True
         else:
-            rm_ok = (not f.get("fix_remove_any")) or _any(f["fix_remove_any"], removed)
-            add_ok = (not f.get("fix_add_any")) or _any(f["fix_add_any"], added)
-            fix_ok = bool(diff) and res_ok and rm_ok and add_ok and not wrong
+            # The fault's own fix, or any alternative listed as just as right.
+            fixes = [f] + list(f.get("fix_alternatives") or [])
+            fix_ok = bool(diff) and res_ok and not wrong and any(fix_matches(x, removed, added) for x in fixes)
         per.append({"id": f["id"], "root_cause_ok": all(hit), "groups_matched": f"{sum(hit)}/{len(hit)}",
                     "localized_ok": loc, "iac_resource_ok": res_ok, "iac_fix_ok": fix_ok, "widened": wrong})
     out["faults"] = per
@@ -292,7 +313,7 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
     if found and not out["localized_ok"]:
         classes.append("not_localized")
     if drift:
-        if removed.strip():
+        if removed.strip() and not out["iac_fix_ok"]:
             classes.append("iac_change_for_drift")
     else:
         if not out["iac_resource_ok"]:
@@ -475,10 +496,12 @@ def invalid_row(fault: dict, reason: str) -> dict:
 
 def collect(runs: Path, split: str | None = None, mode: str | None = None) -> list[dict]:
     """Score every result under runs/<fault>/ (live.json and replay/<n>/result.json)."""
-    faults = {f.id: f for f in catalog.load(split=split, raw=True)}
+    # Both sets: the main catalog and the blind faults (their sealed answers are merged in here,
+    # at scoring). A run is checked for blaming another planted fault of its own set only.
+    faults = {f.id: f for f in catalog.load(split=split, raw=True, set="all")}
     peers = defaultdict(list)
     for f in faults.values():
-        peers[f.app].append(f.data)
+        peers[(f.app, bool(f.data.get("blind")))].append(f.data)
     rows = []
     for fid, f in sorted(faults.items()):
         d = runs / fid
@@ -511,7 +534,7 @@ def collect(runs: Path, split: str | None = None, mode: str | None = None) -> li
                 result = json.loads(res.read_text(encoding="utf-8"))
             except ValueError:
                 result = {"error": "unreadable result"}
-            rows.append(score_one(f.data, result, meta, peers[f.app]))
+            rows.append(score_one(f.data, result, meta, peers[(f.app, bool(f.data.get("blind")))]))
     return rows
 
 
@@ -525,7 +548,7 @@ def main() -> int:
     ap.add_argument("--keep-low-fidelity", action="store_true")
     a = ap.parse_args()
     if a.result:
-        f = {x.id: x for x in catalog.load()}.get(a.fault or "")
+        f = {x.id: x for x in catalog.load(set="all")}.get(a.fault or "")
         if not f:
             sys.exit("--result needs --fault <id>")
         print(json.dumps(score_one(f.data, json.loads(Path(a.result).read_text(encoding="utf-8"))), indent=1))

@@ -144,4 +144,22 @@ class WorkerDriver(Driver):
             self.aws("ecs").update_service(cluster=self.out["cluster"], service=self.out["service"],
                                            desiredCount=int(args["count"]))
             return {"service": self.out["service"], "desired": int(args["count"])}
+        if action == "send_job_burst":
+            return self.send_job_burst(args)
         raise ValueError(f"worker driver: unknown action {action}")
+
+    def send_job_burst(self, args: dict) -> dict:
+        """Outside the app: another producer drops a one-off batch of longer jobs into the jobs
+        queue, on top of the steady load. Nothing in the app changes. These jobs aren't in the
+        driver's own list, so the health sample still measures the steady traffic."""
+        count = int(args.get("count", 400))
+        lo, hi = int(args.get("size_min", 3)), int(args.get("size_max", 6))
+        pre = str(args.get("id_prefix", "bf"))
+        sqs, sent = self.aws("sqs"), 0
+        for start in range(0, count, 10):
+            batch = [{"Id": str(i), "MessageBody": f"{pre}{uuid.uuid4().hex[:10]} {random.randint(lo, hi)}"}
+                     for i in range(min(10, count - start))]
+            r = sqs.send_message_batch(QueueUrl=self.out["jobs_queue_url"], Entries=batch)
+            sent += len(r.get("Successful", []))
+        self.bump("burst_sent")
+        return {"queue": self.out["jobs_queue_url"].rsplit("/", 1)[-1], "sent": sent, "size_s": [lo, hi]}

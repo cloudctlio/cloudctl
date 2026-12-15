@@ -12,6 +12,12 @@ same resources under the same names. A fault's "iac" says which tool it runs on
 that runs on another tool also has "ports": {"<tool>": {"phases": [...], "ground_truth":
 {"<fault id>": {...}}}} with that tool's own edits, resource addresses and fix regexes.
 load() hands out faults already resolved to the tool they run on.
+
+Blind faults (blind/catalog/*.json, ids b01-b10) were written without seeing the combined
+engine's code, rules or results. Their answers (split, kinds, title, ground truth, and each
+port's ground truth) are kept apart in blind/sealed/answers.json. load(set="blind",
+answers=False) hands out a fault with no answers at all, for recording; answered(fault)
+merges the sealed answers in for scoring, after every engine has run.
 """
 from __future__ import annotations
 
@@ -26,6 +32,10 @@ import hintfree
 HERE = Path(__file__).resolve().parent
 APPS = HERE / "apps"
 CATALOG = HERE / "catalog"
+BLIND = HERE / "blind"
+BLIND_CATALOG = BLIND / "catalog"
+SEALED_KEY = BLIND / "sealed" / "answers.json"
+SETS = ("main", "blind", "all")
 
 KINDS = {
     "control", "iam", "config", "network", "drift", "timeouts", "limits", "throttling",
@@ -33,17 +43,22 @@ KINDS = {
 }
 SPLITS = {"tune", "holdout"}
 AWS_ACTIONS = {
-    "orders": {"disable_event_source_mapping", "set_lambda_env", "set_stage_throttle"},
-    "worker": {"delete_route", "set_service_count"},
-    "pipeline": {"disable_rule", "put_function_concurrency"},
+    "orders": {"disable_event_source_mapping", "set_lambda_env", "set_stage_throttle", "hog_account_concurrency"},
+    "worker": {"delete_route", "set_service_count", "send_job_burst"},
+    "pipeline": {"disable_rule", "put_function_concurrency", "start_extra_uploads"},
 }
+# fix_alternatives: other fixes that are just as right, each {"fix_remove_any": [...], "fix_add_any": [...]}.
+# optional_fix_any: for a fault with no IaC change, an IaC change that is still a fair fix (more
+# capacity for a traffic burst); the ground truth then sets iac_change_optional.
 GT_FAULT_KEYS = {"id", "root_cause_all", "localize_any", "iac_resources", "fix_remove_any", "fix_add_any",
-                 "wrong_fix_any", "fix_add_may_match_injected", "tf_resources"}
+                 "wrong_fix_any", "fix_add_may_match_injected", "tf_resources", "fix_alternatives",
+                 "optional_fix_any"}
 IAC_TOOLS = ("terraform", "cloudformation", "cdk", "pulumi")
 PORTS = HERE / "ports"
 # Per-fault keys a port may set for a ground-truth fault. localize_any is added to the
 # Terraform list (naming the deployed resource works in any tool); the rest replace it.
-PORT_GT_REPLACE = ("iac_resources", "fix_remove_any", "fix_add_any", "wrong_fix_any", "fix_add_may_match_injected")
+PORT_GT_REPLACE = ("iac_resources", "fix_remove_any", "fix_add_any", "wrong_fix_any", "fix_add_may_match_injected",
+                   "fix_alternatives", "optional_fix_any")
 
 
 class CatalogError(ValueError):
@@ -116,23 +131,90 @@ def resolve(data: dict, iac: str | None = None) -> dict:
     return out
 
 
+def sealed_answers() -> dict:
+    """The blind faults' answer key, by fault id. Harness only: no engine reads it."""
+    if not SEALED_KEY.exists():
+        return {}
+    return json.loads(SEALED_KEY.read_text(encoding="utf-8")).get("faults", {})
+
+
+def merge_answers(visible: dict, key: dict) -> dict:
+    """A blind fault with its sealed answers put back: what the main catalog's faults carry."""
+    import copy  # noqa: PLC0415
+
+    out = copy.deepcopy(visible)
+    for k in ("split", "kinds", "tags", "title", "ground_truth"):
+        if k in key:
+            out[k] = copy.deepcopy(key[k])
+    for tool, pgt in (key.get("ports_ground_truth") or {}).items():
+        out.setdefault("ports", {}).setdefault(tool, {})["ground_truth"] = copy.deepcopy(pgt)
+    out["blind"] = True
+    return out
+
+
+def unanswered(visible: dict) -> dict:
+    """A blind fault as the recorder sees it: what to deploy, break and watch for, and no answers.
+    The title is its plain name; kinds and ground truth are empty until scoring."""
+    import copy  # noqa: PLC0415
+
+    out = copy.deepcopy(visible)
+    out.update(title=out.get("name") or out["id"], kinds=[], split="holdout", ground_truth={},
+               blind=True, answers_sealed=True)
+    return out
+
+
+def _entries(set_: str):
+    if set_ not in SETS:
+        raise CatalogError(f"unknown fault set {set_!r} (one of {SETS})")
+    dirs = ([CATALOG] if set_ in ("main", "all") else []) + ([BLIND_CATALOG] if set_ in ("blind", "all") else [])
+    for d in dirs:
+        for path in sorted(d.glob("*.json")):
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            for f in cfg["faults"]:
+                yield cfg["app"], f, d == BLIND_CATALOG
+
+
 def load(apps: list[str] | None = None, split: str | None = None, ids: list[str] | None = None,
-         iac: str | None = None, raw: bool = False) -> list[Fault]:
-    """Faults from catalog/*.json, resolved to the IaC tool each runs on (iac= forces one
-    tool for every fault that has it; raw=True leaves them unresolved)."""
+         iac: str | None = None, raw: bool = False, set: str = "main", answers: bool = True) -> list[Fault]:  # noqa: A002
+    """Faults from catalog/*.json (set="main", the default), blind/catalog/*.json (set="blind")
+    or both (set="all"), resolved to the IaC tool each runs on (iac= forces one tool for every
+    fault that has it; raw=True leaves them unresolved). A blind fault comes with its sealed
+    answers merged in, or with none at all when answers=False (for recording)."""
     out = []
-    for path in sorted(CATALOG.glob("*.json")):
-        cfg = json.loads(path.read_text(encoding="utf-8"))
-        app = cfg["app"]
+    key = sealed_answers() if set in ("blind", "all") and answers else {}
+    for app, f, blind in _entries(set):
         if apps and app not in apps:
             continue
-        for f in cfg["faults"]:
-            if split and f.get("split") != split:
-                continue
-            if ids and f["id"] not in ids:
-                continue
-            out.append(Fault(app, f, f) if raw else Fault(app, resolve(f, iac), f))
+        if blind:
+            if answers and f["id"] not in key:
+                raise CatalogError(f"{f['id']}: no answers in {SEALED_KEY.name}")
+            f = merge_answers(f, key[f["id"]]) if answers else unanswered(f)
+        if split and f.get("split") != split:
+            continue
+        if ids and f["id"] not in ids:
+            continue
+        out.append(Fault(app, f, f) if raw else Fault(app, resolve(f, iac), f))
     return out
+
+
+def answered(fault: Fault) -> Fault:
+    """The fault with its answers, resolved to the tool it ran on, for scoring. A main-catalog
+    fault is returned as it is; a blind one gets its sealed answers merged in here, never earlier."""
+    if not fault.data.get("answers_sealed"):
+        return fault
+    key = sealed_answers().get(fault.id)
+    if key is None:
+        raise CatalogError(f"{fault.id}: no answers in {SEALED_KEY.name}")
+    visible = {k: v for k, v in (fault.raw or fault.data).items() if k not in ("answers_sealed",)}
+    merged = merge_answers(visible, key)
+    return Fault(fault.app, resolve(merged, fault.iac), merged)
+
+
+def peers(fault: Fault) -> list[dict]:
+    """The other faults of the same app, unresolved and with answers, for the scorer's
+    "blamed another planted fault" check: the main catalog's for a main fault, the blind set's
+    for a blind one."""
+    return [x.data for x in load(apps=[fault.app], raw=True, set="blind" if fault.data.get("blind") else "main")]
 
 
 # Files the apps deploy as text. A Windows checkout with core.autocrlf=true turns
@@ -313,8 +395,21 @@ def check_fault(fault: Fault) -> list[str]:
             errs.append(f"ground truth {gf.get('id')}: needs root_cause_all and iac_resources")
         if has_edit and not gt.get("expect_no_iac_change") and not (gf.get("fix_add_any") or gf.get("fix_remove_any")):
             errs.append(f"ground truth {gf.get('id')}: needs fix_add_any or fix_remove_any")
-        for k in ("root_cause_all", "localize_any", "fix_remove_any", "fix_add_any", "wrong_fix_any"):
-            for rx in gf.get(k, []):
+        alts = gf.get("fix_alternatives", [])
+        for alt in alts:
+            if not isinstance(alt, dict) or set(alt) - {"fix_remove_any", "fix_add_any"} or not alt:
+                errs.append(f"ground truth {gf.get('id')}: each fix_alternatives entry is "
+                            "{fix_remove_any, fix_add_any}")
+        if gf.get("optional_fix_any") and not gt.get("iac_change_optional"):
+            errs.append(f"ground truth {gf.get('id')}: optional_fix_any needs iac_change_optional")
+        if gt.get("iac_change_optional") and not gt.get("expect_no_iac_change"):
+            errs.append("iac_change_optional only applies with expect_no_iac_change")
+        rx_lists = [(k, gf.get(k, [])) for k in ("root_cause_all", "localize_any", "fix_remove_any", "fix_add_any",
+                                                 "wrong_fix_any", "optional_fix_any")]
+        rx_lists += [(f"fix_alternatives[{i}].{k}", alt.get(k, [])) for i, alt in enumerate(alts)
+                     if isinstance(alt, dict) for k in ("fix_remove_any", "fix_add_any")]
+        for k, rxs in rx_lists:
+            for rx in rxs:
                 try:
                     re.compile(rx, re.I)
                 except re.error as e:

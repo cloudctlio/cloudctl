@@ -17,11 +17,12 @@ view, they stop being blind, the same as o00-w08.
   catalog's), port ground truth, an `expected_fix` where undoing the edits isn't the right
   answer, and notes (setup, break, how the symptom shows, teardown, AWS cost, Lambda
   concurrency). Read it only to score.
-- `check_blind.py`: offline checks (no AWS, Terraform, CDK or Pulumi). Merges the two files
-  in memory and runs the catalog's own checks, the hint-free symptom check, edit anchors and
-  reverts on the fault's tool and its Terraform twin, Python compile / YAML parse of the
-  injected ports, and the expected answer through `score.score_one` (must be PASS with no
-  failure classes). It prints the sealed key's sha256.
+- `check_blind.py`: offline checks (no AWS, Terraform, CDK or Pulumi). Loads the faults the
+  way the harness does, checks the recording view holds nothing from the key, and runs the
+  catalog's own checks, the hint-free symptom check, edit anchors and reverts on the fault's
+  tool and its Terraform twin, Python compile / YAML parse of the injected ports, and the
+  expected answer and the other fair fixes through `score.score_one`. It prints the sealed
+  key's sha256. `tests/test_evalset_blind.py` covers the harness side.
 
 Sealed key sha256 at commit time: see the commit message (`check_blind.py` prints the current one).
 
@@ -49,45 +50,59 @@ Lambda concurrency: all fit the account limit of 10 except **b04, which uses the
 pool on purpose** for about 20 minutes. While it runs every Lambda in the account is throttled.
 b02 peaks around 6-8.
 
-## What the harness needs before these run live
+## How the harness runs them
 
-Nothing here edits harness code. To run them:
+- **Loading.** `evalset.py <command> --set blind` (or `--set all`). Commands that run an
+  engine (`record`, `replay`, `models`, `rescore-combined`) load these faults with no
+  answers at all (`catalog.load(set="blind", answers=False)`: no title, kinds or ground
+  truth). `catalog.answered()` merges `sealed/answers.json` in only when the run is scored,
+  after every engine has finished. `list` shows them by name only. `score`, `engines` and
+  `validate` read the key (they score or check; no engine runs). A blind run is checked for
+  blaming another planted fault of the blind set only.
+- **Older-commit faults (b06, b09).** `record --healthy-ref release` gives the engines the
+  "Release" commit (the last deploy while the app was healthy) as the healthy IaC: exported
+  from the run's own git history to `runs/<id>/healthy-release/`, passed to the SPG fix step
+  as `CLOUDCTL_SPG_BASELINE` and to the combined engine as `--baseline`. Every change since
+  then is in view, the bad one and the unrelated newer one alike, which is what a user who
+  knows "it worked at the last release" would give. The default, `--healthy-ref prev`, keeps
+  HEAD~1, so b06/b09 then test whether an engine looks past the newest commit on its own.
+  Replays and offline re-scores reuse the commit the recording used (`harness.healthy_ref`
+  in `live.meta.json`). The commits are minutes apart; nothing backdates them.
+- **Driver actions.** orders `hog_account_concurrency` (a Lambda `reports-export-<rand>`
+  with its own role, tagged `team=reporting` and `project=cctl-evalset` but not with the
+  app's `eval_run`; invoked asynchronously `invocations_per_concurrency` x the account limit;
+  queued runs expire after 30 minutes and are never retried), worker `send_job_burst`
+  (SendMessageBatch, not in the driver's own sent list), pipeline `start_extra_uploads`
+  (a second uploader thread that stops with the driver).
+- **Cleanup.** What an action makes outside the stack (b04's function, role and log group) is
+  listed in `state.json` before it is made, deleted when the recording ends (also with
+  `--keep`, because it can hold the account's whole Lambda pool), and `teardown` deletes
+  anything still listed.
+- **Symptom checks.** orders `pending_min` (orders older than 20 s still PENDING in a sample
+  of 40) and `post_non2xx_ratio_min` (POSTs since the fault that weren't 2xx: 429, 5xx or no
+  answer).
+- **b04's guard.** `requires.lambda_account_limit_max: 50` skips it on a bigger account, and
+  `record` skips it unless `--allow-account-wide` is given: it throttles every Lambda in the
+  account for about 20 minutes.
+- **Scoring.** `fix_alternatives` (b05: grant kms:Decrypt, or take the key off the queue; a
+  kms:* grant still fails). `iac_change_optional` with `optional_fix_any` (b07: more worker
+  tasks or autoscaling; b10: sku-6 added to the catalog seed): no diff passes as before, and a
+  diff passes only if it matches those, read from the whole diff and the fix's resource. This
+  is loose on purpose: it can't tell more workers from fewer, so the cause must still be right.
+- **Kinds**: `older-commit`, `no-change` and `data` stay as `tags`; b10 has no fitting kind.
 
-1. **Load** `blind/catalog/*.json` (catalog.load only reads `../catalog/`) and merge
-   `sealed/answers.json` in at scoring time only. `check_blind.load()` shows the merge.
-2. **Older-commit faults (b06, b09).** Recording already commits each phase, so the history is
-   right: Initial version, Release, bad change, unrelated change. But `engine_env` hard-codes
-   `CLOUDCTL_SPG_BASELINE=HEAD~1`, which is the commit *with* the bad change in it, so the fix
-   step can't see it. Let the engine look back through history itself (no fixed baseline), or
-   pass the deployed-before-the-incident commit only if that's how a user would run it (that
-   is a hint). Also: the two phases deploy minutes apart; if the older commit should look hours
-   old, backdate it (GIT_AUTHOR_DATE / GIT_COMMITTER_DATE) or add `then_wait_s`.
-3. **New driver actions** (and their entries in `catalog.AWS_ACTIONS`):
-   - orders `hog_account_concurrency`: create a Python Lambda `reports-export-<rand>` with its
-     own role, tagged `eval_run=<prefix>`, that sleeps `sleep_s`; invoke it asynchronously
-     `invocations_per_concurrency` x the account limit. Teardown must delete the function
-     (this drops queued async invokes), its role and its log group, found by the tag, even
-     when the run fails.
-   - worker `send_job_burst`: send `count` messages `"<id_prefix><hex> <size>"` with sizes
-     `size_min`-`size_max` at once (SendMessageBatch). Don't add these ids to the driver's own
-     sent list.
-   - pipeline `start_extra_uploads`: a second uploader thread at `files_per_min`, same key style
-     (`incoming/<hex>.json`), each record `extra_sku` with probability `extra_sku_ratio`, else
-     sku-1..5. Stops with the driver.
-4. **New symptom checks**: orders `pending_min` (PENDING count in `sample_status()`, orders older
-   than 20 s) and orders `post_non2xx_ratio_min` (POST responses that aren't 2xx, so a 429 or
-   a 5xx both count).
-5. **`requires.lambda_account_limit_max`** (b04): skip the fault when the account's Lambda
-   concurrency limit is higher (hogging 1,000 slots is neither cheap nor safe).
-6. **Scoring no-change faults with an optional fix (b07, b10).** `expect_no_iac_change` fails
-   any answer that removes a line, but scaling the worker service out (b07) or adding sku-6
-   to the catalog seed (b10) are reasonable fixes. An `iac_change_optional` flag that accepts
-   no diff or a diff on the listed resources would score them fairly.
-7. **Any-of fixes (b05).** The scorer needs all of fix_remove_any and fix_add_any to match.
-   For b05 both "grant kms:Decrypt" and "take the key off the queue" are right; the key
-   accepts the first only. Groups of alternatives would fix that.
-8. **Kinds**: `older-commit`, `no-change` and `data` are kept as `tags` because `catalog.KINDS`
-   doesn't have them; b10 has no fitting kind.
+## Laptop dry-run, before the first live record
+
+1. `python e2e/evalset/blind/check_blind.py` (10/10, prints the key's sha256).
+2. `python e2e/evalset/evalset.py validate --set blind` with Terraform, cfn-lint, Node/CDK and
+   Pulumi on the PATH (not yet run anywhere).
+3. `python e2e/evalset/evalset.py preflight --set blind`: shows the Lambda account limit
+   (b04 needs 50 or less) and whether the frozen engine matches 627b595.
+4. One cheap fault first, e.g. `record b08 --set blind --with-combined`, then
+   `record b06 --set blind --with-combined --healthy-ref release`, and check
+   `runs/<id>/live.meta.json` (`harness`, `phases`, `symptom_seen`) before the rest.
+5. b04 last, only with `--allow-account-wide`, on an account where nothing else needs Lambda
+   for 20 minutes.
 
 ## Not covered
 
@@ -96,3 +111,5 @@ Nothing here edits harness code. To run them:
 - `evalset.py validate` (terraform validate/fmt, cfn-lint, CDK synth, Pulumi mocks) has not
   been run on these: the tools aren't in the environment they were written in. Run it on the
   laptop before the first live record. Terraform edits were aligned by hand for `fmt`.
+- The three driver actions and two checks are tested against fake AWS clients only; none has
+  run against AWS. The emulator check (`evalset.py emulate`) doesn't model them.

@@ -137,10 +137,10 @@ def estimate_md(e: dict) -> str:
 
 
 def compare(runs: Path, models: list[str], split: str | None = None) -> tuple[str, dict]:
-    faults = {f.id: f for f in catalog.load(split=split)}
+    faults = {f.id: f for f in catalog.load(split=split, set="all")}
     peers = defaultdict(list)
     for f in faults.values():
-        peers[f.app].append(f.data)
+        peers[(f.app, bool(f.data.get("blind")))].append(f.data)
     per_model = {}
     by_fault: dict[str, dict[str, list[str]]] = defaultdict(dict)
     for m in models:
@@ -159,7 +159,7 @@ def compare(runs: Path, models: list[str], split: str | None = None) -> tuple[st
                     res = json.loads(rp.read_text(encoding="utf-8"))
                 except ValueError:
                     res = {"error": "unreadable result"}
-                r = scorer.score_one(f.data, res, meta, peers[f.app])
+                r = scorer.score_one(f.data, res, meta, peers[(f.app, bool(f.data.get("blind")))])
                 r["usage"] = res.get("_usage")
                 rows.append(r)
                 by_fault[fid].setdefault(m, []).append(r["verdict"])

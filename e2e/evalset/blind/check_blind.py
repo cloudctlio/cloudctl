@@ -2,14 +2,17 @@
 
     python e2e/evalset/blind/check_blind.py
 
-Merges blind/catalog/*.json with the sealed answer key in memory (nothing is written),
-then for every fault on its own IaC tool and on its Terraform twin:
-  - catalog.check_fault and check_ports pass (the new driver actions and check keys these
-    faults need are added for this process only; the harness doesn't have them yet),
+Loads the faults the way the harness does (catalog.load(set="blind")): with the sealed answers
+merged in memory for checking, and with none at all for recording (answers=False). Then:
+  - the recording view holds nothing from the answer key,
+and for every fault on its own IaC tool and on its Terraform twin:
+  - catalog.check_fault and check_ports pass,
   - every edit anchor is found exactly once, revert restores the files exactly, the fix
     regexes match / don't match the injected text as the catalog requires,
   - the expected answer (the cause from the key, the expected fix) scores PASS with no
-    failure classes,
+    failure classes, and so do the other fair fixes (b05 key taken off the queue, b07 more
+    workers, b10 the missing SKU added); an unrelated IaC removal on a no-change fault and a
+    kms:* grant on b05 do not,
   - injected CDK/Pulumi Python compiles and injected CloudFormation parses as YAML,
   - symptom text has none of the giveaway words below,
   - no edit repeats an edit of the 30 existing faults.
@@ -32,31 +35,63 @@ sys.path.insert(0, str(HERE.parent))
 import catalog  # noqa: E402
 import score  # noqa: E402
 
-SEALED = HERE / "sealed" / "answers.json"
-# What the harness has to add before these faults can run live (see README).
-NEW_ACTIONS = {"orders": {"hog_account_concurrency"}, "worker": {"send_job_burst"}, "pipeline": {"start_extra_uploads"}}
+SEALED = catalog.SEALED_KEY
 GIVEAWAY = re.compile(r"deploy|release|roll(ed)? ?out|commit|merge|changed|change\b|since the|nobody|pushed|"
                       r"config(uration)? update|after (the|today)", re.I)
 
 
 def load() -> list[tuple[str, dict]]:
-    key = json.loads(SEALED.read_text(encoding="utf-8"))["faults"]
+    key = catalog.sealed_answers()
     out = []
-    for p in sorted((HERE / "catalog").glob("*.json")):
-        doc = json.loads(p.read_text(encoding="utf-8"))
-        for vis in doc["faults"]:
-            s = key[vis["id"]]
-            d = copy.deepcopy(vis)
-            d.update({"split": s["split"], "kinds": s["kinds"], "title": s["title"],
-                      "ground_truth": copy.deepcopy(s["ground_truth"])})
-            for tool, gt in (s.get("ports_ground_truth") or {}).items():
-                d.setdefault("ports", {}).setdefault(tool, {})["ground_truth"] = copy.deepcopy(gt)
-            d["_expected_fix"] = s.get("expected_fix")
-            out.append((doc["app"], d))
+    for f in catalog.load(set="blind", raw=True):
+        d = dict(f.data)
+        d["_expected_fix"] = key[f.id].get("expected_fix")
+        out.append((f.app, d))
     missing = set(key) - {d["id"] for _, d in out}
     if missing:
         raise SystemExit(f"sealed key has faults the catalog doesn't: {sorted(missing)}")
     return out
+
+
+def leaks(f: catalog.Fault, key: dict) -> list[str]:
+    """Anything from the answer key in the fault as the recorder (and so the engines' side of
+    the harness) gets it with answers=False."""
+    text = json.dumps(f.data).lower()
+    out = []
+    if f.data.get("ground_truth") or f.data.get("kinds"):
+        out.append("recording view has ground truth or kinds")
+    for k in ("title",):
+        if key.get(k) and key[k].lower() in text:
+            out.append(f"recording view contains the sealed {k}")
+    gt = key.get("ground_truth") or {}
+    for snippet in [gt.get("root_cause", ""), gt.get("blamed_resource", "")]:
+        if snippet and snippet.lower()[:60] in text:
+            out.append("recording view contains sealed ground-truth text")
+    return out
+
+
+def diff_text(minus: list[str], plus: list[str], context: list[str] | None = None, hunk: str = "") -> str:
+    return "\n".join(["--- a/x", "+++ b/x", f"@@ -1 +1 @@ {hunk}".rstrip()] + [" " + c for c in context or []]
+                     + ["-" + x for x in minus] + ["+" + x for x in plus])
+
+
+# Other fixes a right answer may give, and fixes that must not pass: (fault, tool, resource, diff, should_pass).
+EXTRA = [
+    ("b05", "terraform", "aws_sqs_queue.jobs",
+     diff_text(["  kms_master_key_id          = aws_kms_key.jobs.arn"], []), True),
+    ("b05", "pulumi", "jobs-queue", diff_text(["    kms_master_key_id=jobs_key.arn,"], []), True),
+    ("b05", "terraform", "aws_iam_role_policy.task",
+     diff_text([], ['        Action   = ["kms:*"]', "        Resource = \"*\""]), False),
+    ("b07", "terraform", "var.worker_count",
+     diff_text(["  default = 4"], ["  default = 8"], ["  type        = number"], 'variable "worker_count" {'), True),
+    ("b07", "cloudformation", "WorkerCount",
+     diff_text(["    Default: 4"], ["    Default: 8"], ["  WorkerCount:", "    Type: Number"]), True),
+    ("b07", "cloudformation", "JobsQueue", diff_text(["      VisibilityTimeout: 60"], ["      VisibilityTimeout: 120"]), False),
+    ("b10", "cdk", "CatalogTable",
+     diff_text(['CATALOG_PRICES = {"sku-1": 5, "sku-2": 12, "sku-3": 30, "sku-4": 7, "sku-5": 99}'],
+               ['CATALOG_PRICES = {"sku-1": 5, "sku-2": 12, "sku-3": 30, "sku-4": 7, "sku-5": 99, "sku-6": 10}']), True),
+    ("b10", "terraform", "aws_lambda_function.enrich", diff_text(["  timeout       = 30"], ["  timeout       = 60"]), False),
+]
 
 
 def expected_answer(f: catalog.Fault, exp: dict | None) -> dict:
@@ -112,18 +147,19 @@ def syntax(f: catalog.Fault, work: Path) -> list[str]:
 
 
 def main() -> int:
-    for app, acts in NEW_ACTIONS.items():
-        catalog.AWS_ACTIONS[app] = catalog.AWS_ACTIONS[app] | acts
     old_edits = {(e["file"], e["after"]) for f in catalog.load(raw=True)
                  for ph in f.data["phases"] for e in ph.get("edits", [])}
     old_edits |= {(e["file"], e["after"]) for f in catalog.load(raw=True)
                   for port in (f.data.get("ports") or {}).values() for ph in port.get("phases", []) for e in ph.get("edits", [])}
     faults = load()
+    key = catalog.sealed_answers()
+    sealed_view = {f.id: f for f in catalog.load(set="blind", answers=False)}
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:
         for i, (app, d) in enumerate(faults):
             exp = d.pop("_expected_fix")
             probs = catalog.check_ports(d)
+            probs += leaks(sealed_view[d["id"]], key[d["id"]])
             if GIVEAWAY.search(d["symptom"]):
                 probs.append(f"symptom has a giveaway word: {GIVEAWAY.search(d['symptom']).group(0)!r}")
             for e in [e for ph in d["phases"] for e in ph.get("edits", [])] + \
@@ -141,6 +177,16 @@ def main() -> int:
                 r = score.score_one(f.data, expected_answer(f, exp), {"iac": tool, "mode": "offline", "app": app})
                 if r["verdict"] != "PASS" or r["classes"]:
                     probs.append(f"{tag} expected answer scores {r['verdict']} {r['classes']} {r.get('faults')}")
+            for fid, tool, res, diff, should in EXTRA:
+                if fid != d["id"]:
+                    continue
+                f = catalog.Fault(app, catalog.resolve(d, tool), d)
+                ans = {**expected_answer(f, exp), "iac_fix": {"resource": res, "diff": diff, "status": "ok"}}
+                r = score.score_one(f.data, ans, {"iac": tool, "mode": "offline", "app": app})
+                ok = r["verdict"] == "PASS" and not r["classes"]
+                if ok != should:
+                    probs.append(f"[{tool}] other fix on {res} scores {r['verdict']} {r['classes']}, expected "
+                                 f"{'PASS' if should else 'not PASS'}")
             status = "ok" if not probs else "PROBLEMS"
             print(f"{d['id']} {app:8} {d.get('iac', 'terraform'):14} {status}")
             for p in probs:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import time
 import uuid
 
@@ -15,6 +16,7 @@ class PipelineDriver(Driver):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.uploads: list[tuple[str, float]] = []
+        self.extra: threading.Thread | None = None
 
     def rate_per_s(self) -> float:
         return float(self.p.get("files_per_min", 4)) / 60.0
@@ -75,4 +77,42 @@ class PipelineDriver(Driver):
             self.aws("lambda").put_function_concurrency(FunctionName=fn,
                                                         ReservedConcurrentExecutions=int(args["reserved"]))
             return {"function": fn, "reserved": int(args["reserved"])}
+        if action == "start_extra_uploads":
+            return self.start_extra_uploads(args)
         raise ValueError(f"pipeline driver: unknown action {action}")
+
+    def start_extra_uploads(self, args: dict) -> dict:
+        """Outside the app: a second sender starts uploading order files into incoming/, in the
+        same key style, until the recording ends. Each of its records is the extra SKU with
+        probability extra_sku_ratio. Nothing in the app changes. Its files aren't in the
+        driver's own list, so the health sample still measures the steady traffic."""
+        per_min = float(args.get("files_per_min", 2))
+        lo, hi = int(args.get("records_min", 5)), int(args.get("records_max", 20))
+        sku, ratio = str(args.get("extra_sku", "sku-6")), float(args.get("extra_sku_ratio", 0.3))
+
+        def upload() -> None:
+            n = random.randint(lo, hi)
+            recs = [{"sku": sku if random.random() < ratio else f"sku-{random.randint(1, 5)}",
+                     "qty": random.randint(1, 4)} for _ in range(n)]
+            self.aws("s3").put_object(Bucket=self.out["uploads_bucket"], Key=f"incoming/{uuid.uuid4().hex[:12]}.json",
+                                      Body=json.dumps({"records": recs}).encode(), ContentType="application/json")
+            self.bump("uploaded_second_sender")
+
+        def loop() -> None:
+            interval = 60.0 / max(per_min, 0.01)
+            while not self.stop_ev.is_set():
+                try:
+                    upload()
+                except Exception as exc:  # noqa: BLE001
+                    self.bump(f"second_sender_error {type(exc).__name__}")
+                self.stop_ev.wait(interval)
+
+        self.extra = threading.Thread(target=loop, daemon=True)
+        self.extra.start()
+        return {"bucket": self.out["uploads_bucket"], "files_per_min": per_min, "extra_sku": sku,
+                "extra_sku_ratio": ratio}
+
+    def stop(self) -> None:
+        super().stop()
+        if self.extra:
+            self.extra.join(timeout=30)

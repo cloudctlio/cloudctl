@@ -67,6 +67,7 @@ import emulator  # noqa: E402
 import modelswap  # noqa: E402
 import hintfree  # noqa: E402
 from drivers import get_driver  # noqa: E402
+from drivers.base import cleanup_out_of_band  # noqa: E402
 from leakguard import LeakGuard  # noqa: E402
 from iac import backends  # noqa: E402
 
@@ -227,21 +228,58 @@ def with_fix_check_terraform(env: dict) -> dict:
     return {**env, "CLOUDCTL_TERRAFORM_BIN": tf} if tf else env
 
 
-def engine_env(f: catalog.Fault, where: Path, a, history: str | None = None) -> dict:
+def engine_env(f: catalog.Fault, where: Path, a, history: str | None = None,
+               healthy: Path | None = None) -> dict:
     """Which engine picks cctl's fix. "spg" (the default): the Setting
     Provenance Graph, with today's fix step also run on the same diagnosis for
     comparison (kept in iac_fix_today). "today": the old fix step alone.
     The healthy IaC is the test repo's previous commit (HEAD~1), as a user
-    would set it; with --history copy, the untouched app (a hint: its only
-    difference from the deployed IaC is the planted change)."""
+    would set it; with --healthy-ref release, the files as they were at the last
+    deploy that was healthy (healthy=, see healthy_dir); with --history copy, the
+    untouched app (a hint: its only difference from the deployed IaC is the planted change)."""
     if getattr(a, "engine", "spg") != "spg":
         return {}
     if (history or getattr(a, "history", "plain")) != "copy":
+        if healthy is not None:
+            return {"CLOUDCTL_SPG_BASELINE": str(healthy.resolve()), "CLOUDCTL_SPG_COMPARE": "1"}
         return {"CLOUDCTL_SPG_BASELINE": "HEAD~1", "CLOUDCTL_SPG_COMPARE": "1"}
     base = where / "baseline"
     if not base.exists():
         catalog.copy_app(f.app, base, f.iac)
     return {"CLOUDCTL_SPG_BASELINE": str(base.resolve()), "CLOUDCTL_SPG_COMPARE": "1"}
+
+
+HEALTHY_REFS = ("prev", "release")
+
+
+def export_commit(repo: Path, commit: str, dest: Path) -> Path:
+    """The test IaC's files as they were at one commit, in dest (no .git). Used for
+    --healthy-ref release: the last deploy that was healthy, the way a user who knows
+    "it worked at the last release" would point the engines at it."""
+    import io  # noqa: PLC0415
+    import tarfile  # noqa: PLC0415
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    r = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", commit], capture_output=True, timeout=120,
+                       check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"git archive {commit} failed: {r.stderr.decode(errors='replace').strip()[:300]}")
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+        for m in t.getmembers():
+            if m.name.startswith(("/", "..")) or ".." in Path(m.name).parts or not (m.isfile() or m.isdir()):
+                continue
+            t.extract(m, dest)
+    return dest
+
+
+def healthy_dir(where: Path, iac: Path, harness: dict) -> Path | None:
+    """With --healthy-ref release, the IaC as it was at the recorded healthy commit, exported
+    from the run's own git history into where/healthy-release; otherwise None (HEAD~1)."""
+    ref = (harness or {}).get("healthy_ref") or {}
+    if ref.get("mode") != "release" or not ref.get("commit") or not (iac / ".git").exists():
+        return None
+    return export_commit(iac, ref["commit"], where / "healthy-release")
 
 
 def trace_cmd(symptom: str, iac: Path, out_json: Path, record: Path) -> list[str]:
@@ -311,12 +349,27 @@ def lambda_headroom() -> int:
     return boto3.client("lambda", region_name=REGION).get_account_settings()["AccountLimit"]["UnreservedConcurrentExecutions"]
 
 
-def unmet_requirements(f: catalog.Fault) -> str | None:
+def lambda_account_limit() -> int:
+    import boto3  # noqa: PLC0415
+    return int(boto3.client("lambda", region_name=REGION).get_account_settings()["AccountLimit"]["ConcurrentExecutions"])
+
+
+def unmet_requirements(f: catalog.Fault, a=None) -> str | None:
     if f.iac != "terraform":
         miss = backends.preflight(f.iac)
         if miss:
             return f"runs on {f.iac}, and this machine lacks " + "; ".join(miss)
     req = f.data.get("requires") or {}
+    if "lambda_account_limit_max" in req:
+        if not getattr(a, "allow_account_wide", False):
+            return ("throttles every Lambda function in the account for about 20 minutes; record it only with "
+                    "--allow-account-wide, on an account nothing else depends on")
+        # A fault that fills the account's whole Lambda pool (b04) only fits a small pool: on a
+        # 1,000-unit account it would need thousands of runs, and it would throttle everything else.
+        limit = lambda_account_limit()
+        if limit > req["lambda_account_limit_max"]:
+            return (f"fills the account's Lambda concurrency, which is {limit} here; it runs only where the "
+                    f"limit is {req['lambda_account_limit_max']} or less")
     if "lambda_unreserved_min" in req:
         have = lambda_headroom()
         if have < req["lambda_unreserved_min"]:
@@ -365,9 +418,11 @@ def baseline_invalid(fid: str) -> str | None:
     return None
 
 
-def harness_record(f: catalog.Fault, history: str) -> dict:
+def harness_record(f: catalog.Fault, history: str, healthy_ref: str = "prev") -> dict:
     """What the engines were given, and whether the run counts as hint-free."""
-    sym = hintfree.symptom_problems(f.raw or f.data)
+    # The symptom is checked against the answers too (harness only; no engine sees them).
+    fa = catalog.answered(f)
+    sym = hintfree.symptom_problems(fa.raw or fa.data)
     freeze = hintfree.engine_freeze(REPO)
     seen = f.id in hintfree.SEEN_WHEN_RULES_WRITTEN
     why = []
@@ -382,7 +437,10 @@ def harness_record(f: catalog.Fault, history: str) -> dict:
     if seen:
         why.append("the combined engine's rules were written with this fault in view")
     return {"history": history, "symptom": f.symptom, "symptom_problems": sym, "engine_freeze": freeze,
-            "seen_when_rules_written": seen, "hint_free": not why, "why_not": why}
+            "seen_when_rules_written": seen, "blind": bool(f.data.get("blind")),
+            "answers_sealed_during_run": bool(f.data.get("answers_sealed")),
+            "healthy_ref": {"mode": healthy_ref if history != "copy" else "copy"},
+            "hint_free": not why, "why_not": why}
 
 
 def record_one(f: catalog.Fault, a) -> None:
@@ -390,7 +448,7 @@ def record_one(f: catalog.Fault, a) -> None:
     if (d / "done.json").exists() and not a.force and not baseline_invalid(f.id):
         log(f"{f.id}: already recorded (use --force to redo)")
         return
-    why = unmet_requirements(f)
+    why = unmet_requirements(f, a)
     if why:
         log(f"{f.id}: SKIPPED: {why}")
         write_json(d / "skipped.json", {"reason": why, "at": now_iso()})
@@ -419,7 +477,8 @@ def record_one(f: catalog.Fault, a) -> None:
                   "engine": getattr(a, "engine", "spg"),
                   "cctl": cctl_exe(), "model_env": {k: v for k, v in os.environ.items()
                                                     if k.startswith("CLOUDCTL_MODEL") or k in ("CLOUDCTL_CRITIC_MODEL", "CLOUDCTL_LOG_MODEL")}}
-    meta["harness"] = harness_record(f, history)
+    healthy_ref = getattr(a, "healthy_ref", None) or "prev"
+    meta["harness"] = harness_record(f, history, healthy_ref)
     if not meta["harness"]["hint_free"]:
         log(f"{f.id}: not hint-free: {'; '.join(meta['harness']['why_not'])}")
     set_state(f.id, stage="deploying", prefix=prefix, iac=str(iac), tool=f.iac, app=f.app)
@@ -482,7 +541,11 @@ def record_one(f: catalog.Fault, a) -> None:
                     hist.commit("Update infrastructure")
                 meta["phases"].append({"phase": i, "edits": len(ph["edits"]), "at": now_iso()})
             for act in ph.get("aws", []):
-                res = drv.act(act["action"], act.get("args", {}))
+                try:
+                    res = drv.act(act["action"], act.get("args", {}))
+                finally:
+                    if getattr(drv, "oob", None):
+                        set_state(f.id, oob=drv.oob)
                 meta["phases"].append({"phase": i, "aws": act["action"], "result": res, "at": now_iso()})
             if ph.get("then_wait_s"):
                 log(f"{f.id}: phase {i + 1} done; waiting {ph['then_wait_s']} s")
@@ -494,6 +557,12 @@ def record_one(f: catalog.Fault, a) -> None:
                 (iac / "NOTES.md").write_text(hintfree.BUSY_NOTE, encoding="utf-8")
                 hist.commit("Add operations notes")
             meta["harness"]["git_log"] = hist.log()
+            if healthy_ref == "release":
+                # The "Release" commit: the last one deployed while the app was healthy. Every change
+                # after it is in the engines' view, not only the newest commit.
+                meta["harness"]["healthy_ref"].update(commit=hist.commits[1],
+                                                      commits_after=len(hist.commits) - 2)
+                spg_env = engine_env(f, d, a, history, healthy_dir(d, iac, meta["harness"]))
         log(f"{f.id}: fault injected; waiting for the symptom (up to {a.warmup_max} s)")
         seen, facts, waited = wait_symptom(f, drv, a.warmup_max)
         meta.update(symptom_seen=seen, symptom_facts=facts, inject_to_cctl_s=round(waited))
@@ -518,7 +587,8 @@ def record_one(f: catalog.Fault, a) -> None:
             log(f"{f.id}: trace engine finished in {meta['trace']['wall_seconds']} s "
                 f"(exit {meta['trace']['exit_code']})")
         if getattr(a, "with_combined", False):
-            cbase = None
+            # None: the engine finds the previous version itself (HEAD~1), as for a user.
+            cbase = healthy_dir(d, iac, meta["harness"]) if hist else None
             if history == "copy":
                 cbase = d / "baseline"
                 if not cbase.exists():
@@ -582,6 +652,10 @@ def record_one(f: catalog.Fault, a) -> None:
         if drv:
             drv.stop()
             meta["load"] = drv.summary()
+            if getattr(drv, "oob", None):
+                # Made outside the stack by a driver action (b04's "other team's" Lambda): always
+                # deleted, --keep or not, because it can hold the whole account's Lambda concurrency.
+                meta["out_of_band_cleanup"] = cleanup_oob(f.id, drv.oob)
         snapshot(d, iac)
         merge_recordings(d)
         if a.keep:
@@ -590,9 +664,11 @@ def record_one(f: catalog.Fault, a) -> None:
             destroy(f.id, iac, prefix, tflog, f.iac, f.app)
         meta["finished_at"] = now_iso()
         write_json(d / "live.meta.json", meta)
+    # Every engine has run: only now does a blind fault get its sealed answers.
+    fa = catalog.answered(f)
     if "error" not in meta and "invalid" not in meta and (d / "live.json").exists():
-        peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
-        row = scorer.score_one(f.data, read_json(d / "live.json", {}), {**meta, "mode": "live"}, peers)
+        peers = catalog.peers(fa)
+        row = scorer.score_one(fa.data, read_json(d / "live.json", {}), {**meta, "mode": "live"}, peers)
         write_json(d / "done.json", {"at": now_iso(), "verdict": row["verdict"], "classes": row["classes"],
                                      "set": row["set"]})
         log(f"{f.id}: live verdict {row['verdict']} ({row['set']}) {row['classes'] or ''}")
@@ -600,9 +676,9 @@ def record_one(f: catalog.Fault, a) -> None:
                       ("combined-late", "combined_late")):
         if "error" in meta or "invalid" in meta or not (d / f"{name}.json").exists():
             continue
-        peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
+        peers = catalog.peers(fa)
         tmeta = {**meta, **(meta.get(key) or {}), "mode": "live", "engine": name}
-        trow = scorer.score_one(f.data, read_json(d / f"{name}.json", {}), tmeta, peers)
+        trow = scorer.score_one(fa.data, read_json(d / f"{name}.json", {}), tmeta, peers)
         write_json(d / f"{name}.done.json", {"at": now_iso(), "verdict": trow["verdict"], "set": trow["set"],
                                             "classes": trow["classes"], "row": trow})
         log(f"{f.id}: {name} engine verdict {trow['verdict']} ({trow['set']}) {trow['classes'] or ''}")
@@ -627,6 +703,18 @@ def merge_recordings(d: Path) -> None:
         for p in parts:
             if p.exists():
                 out.write(p.read_text(encoding="utf-8").rstrip("\n") + "\n")
+
+
+def cleanup_oob(fid: str, items: list[dict]) -> list[str]:
+    """Delete what driver actions made outside the app's stack; the list stays in state.json
+    until every item is gone, so `teardown` can finish the job."""
+    lines = cleanup_out_of_band(REGION, items)
+    for ln in lines:
+        log(f"{fid}: out of band: {ln}")
+    failed = {ln.split(": NOT deleted", 1)[0] for ln in lines if ": NOT deleted" in ln}
+    left = [it for it in items if f"{it.get('type')} {it.get('name')}" in failed]
+    set_state(fid, oob=left)
+    return lines
 
 
 def destroy(fid: str, iac: Path, prefix: str, tflog: Path, tool: str = "terraform", app: str = "") -> None:
@@ -698,7 +786,8 @@ def replay_one(f: catalog.Fault, run: int, a, model: str | None = None) -> dict 
         env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str((d / "diff-first.json").resolve())
     for k in ("CLOUDCTL_SPG_BASELINE", "CLOUDCTL_SPG_COMPARE", "CLOUDCTL_SPG_PICK"):
         env.pop(k, None)
-    env.update(engine_env(f, rd, a, (live_meta.get("harness") or {}).get("history", "copy")))
+    lh = live_meta.get("harness") or {}
+    env.update(engine_env(f, rd, a, lh.get("history", "copy"), healthy_dir(rd, iac, lh)))
     meta = {"fault": f.id, "app": f.app, "iac": tool, "prefix": live_meta.get("prefix"), "run": run, "mode": "replay",
             "started_at": now_iso(), "model": model or env.get("CLOUDCTL_MODEL"),
             "engine": getattr(a, "engine", "spg")}
@@ -713,8 +802,8 @@ def replay_one(f: catalog.Fault, run: int, a, model: str | None = None) -> dict 
     meta["replay"], meta["usage"] = res.get("_replay"), res.get("_usage")
     shutil.rmtree(iac, ignore_errors=True)
     write_json(rd / "meta.json", meta)
-    peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
-    row = scorer.score_one(f.raw or f.data, res or {"error": "no result"}, meta, peers)
+    fa = catalog.answered(f)
+    row = scorer.score_one(fa.raw or fa.data, res or {"error": "no result"}, meta, catalog.peers(fa))
     fid = (res.get("_replay") or {}).get("fidelity")
     leaks = (meta.get("leak_guard") or {}).get("blocked_total", 0)
     log(f"{f.id} replay {run}: {row['verdict']} {row['classes'] or ''} fidelity={fid} blocked_live_reads={leaks}")
@@ -949,8 +1038,11 @@ def cmd_emulate(a) -> int:
 
 # ── commands ──────────────────────────────────────────────────────────────────
 
-def select(a) -> list[catalog.Fault]:
-    fs = catalog.load(apps=a.app, split=a.split, ids=a.ids or None, raw=True)
+def select(a, answers: bool = True) -> list[catalog.Fault]:
+    """The faults a command works on. answers=False for anything that runs an engine: a blind
+    fault then comes with no answers at all, and catalog.answered() adds them only to score."""
+    fs = catalog.load(apps=a.app, split=a.split, ids=a.ids or None, raw=True, set=getattr(a, "set", None) or "main",
+                      answers=answers)
     if a.ids:
         missing = set(a.ids) - {f.id for f in fs}
         if missing:
@@ -965,13 +1057,14 @@ def select(a) -> list[catalog.Fault]:
 
 
 def cmd_list(a) -> None:
-    for f in select(a):
+    # Blind faults are listed by name only: their kinds and titles are part of the sealed answers.
+    for f in select(a, answers=False):
         print(f"{f.id:4} {f.app:9} {f.iac:15} {f.split:8} {','.join(f.kinds):42} {f.title}")
 
 
 def cmd_validate(a) -> int:
     import tempfile  # noqa: PLC0415
-    fs = catalog.load()
+    fs = catalog.load(set=getattr(a, "set", None) or "main")
     errs = 0
     tmp = Path(tempfile.mkdtemp(prefix="evalset-validate-"))
     kinds = set()
@@ -1017,13 +1110,15 @@ def cmd_preflight(a) -> None:
     import boto3  # noqa: PLC0415
     v = subprocess.run([tf_bin(), "version", "-json"], capture_output=True, text=True)
     log(f"terraform {json.loads(v.stdout or '{}').get('terraform_version', '?')} ({tf_bin()})")
-    for tool in sorted({f.iac for f in select(a)} - {"terraform"}):
+    for tool in sorted({f.iac for f in select(a, answers=False)} - {"terraform"}):
         miss = backends.preflight(tool)
         log(f"{tool}: " + ("ready" if not miss else "MISSING " + "; ".join(miss) + " (its faults will be skipped)"))
     ident = boto3.client("sts", region_name=REGION).get_caller_identity()
     log(f"AWS account {ident['Account']}, region {REGION}")
     head = lambda_headroom()
     log(f"Lambda unreserved concurrency {head}" + ("" if head >= 11 else "  (o02 will be skipped: needs 11)"))
+    log(f"Lambda account concurrency limit {lambda_account_limit()} (b04 runs only at 50 or less, "
+        f"and only with --allow-account-wide)")
     exe = shutil.which(cctl_exe())
     log(f"cloudctl: {exe or 'NOT FOUND (activate the cctl venv or set CCTL_BIN)'}; sweep python: {cctl_python()}")
     if exe:
@@ -1049,7 +1144,7 @@ def cmd_preflight(a) -> None:
 
 
 def cmd_record(a) -> None:
-    fs = select(a)
+    fs = select(a, answers=False)
     log(f"recording {len(fs)} faults: {' '.join(f.id for f in fs)} (about 20-30 min each)")
     for f in fs:
         record_one(f, a)
@@ -1057,7 +1152,7 @@ def cmd_record(a) -> None:
 
 
 def cmd_replay(a) -> None:
-    fs = [f for f in select(a) if (fdir(f.id) / "done.json").exists()]
+    fs = [f for f in select(a, answers=False) if (fdir(f.id) / "done.json").exists()]
     if not fs:
         sys.exit("nothing recorded yet for that selection (run `record` first, or copy runs/ from the machine that did)")
     log(f"replaying {len(fs)} faults x {a.runs} runs")
@@ -1108,7 +1203,9 @@ def rescore_combined_one(f: catalog.Fault, a) -> dict:
     iac, base = wd / "iac", wd / "baseline"
     shutil.copytree(d / "snapshot", iac)
     if (iac / ".git").exists():
-        base = None      # the run's own git history: the engine finds the previous version itself
+        # The run's own git history: the engine finds the previous version itself, unless the run
+        # was recorded with --healthy-ref release (then the same healthy commit it had live).
+        base = healthy_dir(wd, iac, (read_json(d / "live.meta.json", {}) or {}).get("harness") or {})
     else:
         # A run from before Dec 15: no git history was kept, so the untouched app stands in (a hint).
         catalog.copy_app(f.app, base, f.iac)
@@ -1124,9 +1221,10 @@ def rescore_combined_one(f: catalog.Fault, a) -> dict:
     if not out.exists():
         row["rescore"], row["note"] = "error", f"exit {meta.get('exit_code')}; see {wd.name}/combined.log"
         return row
-    peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
+    fa = catalog.answered(f)
+    peers = catalog.peers(fa)
     live_meta = read_json(d / "live.meta.json", {}) or {}
-    trow = scorer.score_one(f.data, read_json(out, {}),
+    trow = scorer.score_one(fa.data, read_json(out, {}),
                             {**live_meta, **meta, "mode": "live", "engine": "combined-rescore"}, peers)
     write_json(d / "combined-rescore.done.json", {"at": now_iso(), "verdict": trow["verdict"],
                                                   "classes": trow["classes"], "note": note, "row": trow})
@@ -1138,7 +1236,7 @@ def rescore_combined_one(f: catalog.Fault, a) -> dict:
 def cmd_rescore_combined(a) -> None:
     """Re-score saved runs with the combined engine, offline: no AWS, no model calls.
     Needs each run's snapshot/ and, for faults changed by hand, its diff-first.json."""
-    fs = [f for f in select(a) if (fdir(f.id) / "live.meta.json").exists()]
+    fs = [f for f in select(a, answers=False) if (fdir(f.id) / "live.meta.json").exists()]
     if not fs:
         sys.exit(f"no saved runs under {RUNS} for that selection")
     rows = [rescore_combined_one(f, a) for f in fs]
@@ -1161,7 +1259,8 @@ def engines_table(runs: Path, faults: list) -> tuple[str, dict]:
         meta = read_json(d / "live.meta.json", {}) or {}
         bad = ((read_json(d / "invalid.json", {}) or {}).get("reason", "invalid") if (d / "invalid.json").exists()
                else ("baseline_unhealthy" if meta.get("baseline_healthy") is False else None))
-        peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
+        f = catalog.answered(f)
+        peers = catalog.peers(f)
         hf = (meta.get("harness") or {}).get("hint_free") is True
         row = {"id": f.id, "iac": f.iac, "set": "invalid" if bad else None, "hint_free": hf}
         for eng, fn in ENGINE_FILES:
@@ -1210,7 +1309,7 @@ def cmd_engines(a) -> None:
 def cmd_models(a) -> None:
     """Model swap: replay the same recordings with each model in --models."""
     models = modelswap.parse_models(a.models)
-    fs = [f for f in select(a) if (fdir(f.id) / "done.json").exists()]
+    fs = [f for f in select(a, answers=False) if (fdir(f.id) / "done.json").exists()]
     if not fs:
         sys.exit("nothing recorded yet for that selection (run `record` first, or copy runs/ from the machine that did)")
     est = modelswap.estimate(RUNS, [f.id for f in fs], models, a.runs, modelswap.parse_prices(a.price),
@@ -1229,7 +1328,7 @@ def cmd_models(a) -> None:
 def cmd_cost(a) -> None:
     """Estimate a model swap's cost from recorded usage, without running anything."""
     models = modelswap.parse_models(a.models)
-    ids = [f.id for f in select(a)]
+    ids = [f.id for f in select(a, answers=False)]
     est = modelswap.estimate(RUNS, ids, models, a.runs, modelswap.parse_prices(a.price),
                              modelswap.parse_tokens(a.assume_tokens))
     print(modelswap.estimate_md(est))
@@ -1293,6 +1392,8 @@ def cmd_teardown(a) -> None:
     for d in sorted(RUNS.glob("*/state.json")):
         st = read_json(d, {}) or {}
         fid = d.parent.name
+        if st.get("oob"):
+            cleanup_oob(fid, st["oob"])
         if st.get("stage") in ("deploying", "deployed", "destroying"):
             iac = Path(st.get("iac") or d.parent / "iac")
             tool = st.get("tool") or "terraform"
@@ -1314,7 +1415,7 @@ def cmd_teardown(a) -> None:
 
 
 def cmd_status(a) -> None:
-    for f in catalog.load():
+    for f in catalog.load(set=getattr(a, "set", None) or "all", answers=False):
         d = fdir(f.id)
         st = (read_json(d / "state.json", {}) or {}).get("stage", "-")
         done = read_json(d / "done.json")
@@ -1332,6 +1433,13 @@ def main() -> int:
     ap.add_argument("ids", nargs="*", help="fault ids (default: all in the selection)")
     ap.add_argument("--app", action="append", choices=["orders", "worker", "pipeline"])
     ap.add_argument("--split", choices=["tune", "holdout"])
+    ap.add_argument("--set", choices=list(catalog.SETS),
+                    help="which faults: main (catalog/, the default), blind (blind/catalog/, b01-b10, written without "
+                         "seeing the combined engine; answers stay sealed until scoring) or all")
+    ap.add_argument("--healthy-ref", choices=list(HEALTHY_REFS), default="prev",
+                    help="record: what the engines take as the last healthy IaC. prev (default): the previous commit "
+                         "(HEAD~1), as cctl assumes for a user. release: the commit deployed while the app was "
+                         "still healthy, so a bad change that isn't the newest commit (b06, b09) is in view too")
     ap.add_argument("--mode", choices=["live", "replay"], help="score: only live or only replay results")
     ap.add_argument("--runs", type=int, default=3, help="replay: runs per fault")
     ap.add_argument("--jobs", type=int, default=1, help="replay: runs in parallel")
@@ -1350,6 +1458,9 @@ def main() -> int:
                     help="run the selected faults on this IaC tool instead of the one each is assigned "
                          "(faults without that port are skipped)")
     ap.add_argument("--keep-low-fidelity", action="store_true")
+    ap.add_argument("--allow-account-wide", action="store_true",
+                    help="record: also run faults that affect the whole AWS account (b04 fills its Lambda "
+                         "concurrency for about 20 minutes); without it they are skipped")
     ap.add_argument("--baseline", type=int, default=240, help="record: seconds of healthy traffic before the fault")
     ap.add_argument("--allow-unhealthy-baseline", action="store_true",
                     help="record: inject and run cctl even if the app isn't healthy first (debugging only; "

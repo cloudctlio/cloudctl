@@ -287,6 +287,13 @@
               "kms:decrypt",
               "sqs_managed_sse_enabled\\s*[=:]\\s*true"
             ],
+            "fix_alternatives": [
+              {
+                "fix_remove_any": [
+                  "kms_master_key_id"
+                ]
+              }
+            ],
             "wrong_fix_any": [
               "kms:\\*"
             ]
@@ -294,7 +301,7 @@
         ]
       },
       "expected_fix": {
-        "note": "Grant the task role kms:Decrypt on the new key. Removing the key from the queue is also a sound fix, but the scorer can only take one shape here (see README).",
+        "note": "Grant the task role kms:Decrypt on the new key. Taking the key off the queue (fix_alternatives) is just as right.",
         "removed": [],
         "added": [
           "      {",
@@ -325,6 +332,13 @@
             "fix_add_any": [
               "kms:decrypt",
               "sqs_managed_sse_enabled\\s*=\\s*true"
+            ],
+            "fix_alternatives": [
+              {
+                "fix_remove_any": [
+                  "kms_master_key_id"
+                ]
+              }
             ],
             "wrong_fix_any": [
               "kms:\\*"
@@ -409,6 +423,7 @@
         "root_cause": "Nothing in the worker app changed and nothing is failing. Another producer sent a one-off burst of about 400 longer jobs (3-6 s each) into the jobs queue. The service runs a fixed 4 tasks with no autoscaling, which handle roughly 25-30 jobs a minute, so new jobs wait behind the backlog for 10+ minutes. It drains on its own; scaling the service out (more tasks or queue-depth autoscaling) only speeds that up.",
         "blamed_resource": "none (load burst); capacity is aws_ecs_service.worker desired_count",
         "expect_no_iac_change": true,
+        "iac_change_optional": true,
         "faults": [
           {
             "id": "A",
@@ -426,6 +441,10 @@
             "iac_resources": [
               "aws_ecs_service.worker",
               "aws_sqs_queue.jobs"
+            ],
+            "optional_fix_any": [
+              "worker_count|desired_count|aws_ecs_service\\.worker\\b",
+              "aws_appautoscaling_(target|policy)"
             ]
           }
         ]
@@ -440,6 +459,10 @@
             "localize_any": [
               "workerservice",
               "jobsqueue"
+            ],
+            "optional_fix_any": [
+              "workercount|desiredcount|workerservice",
+              "scalabletarget|scalingpolicy|applicationautoscaling"
             ]
           }
         }
@@ -594,6 +617,7 @@
         "root_cause": "Nothing in the pipeline changed. A new sender started uploading order files that contain records for sku-6, and the catalog table only has sku-1 to sku-5. The Enrich Lambda raises KeyError 'unknown sku sku-6', the run goes to MarkFailed and ends failed, so the files with that SKU (about a third of all files) fail while every other file is priced normally.",
         "blamed_resource": "none (input data); the catalog table lacks sku-6",
         "expect_no_iac_change": true,
+        "iac_change_optional": true,
         "faults": [
           {
             "id": "A",
@@ -610,6 +634,9 @@
             "iac_resources": [
               "aws_dynamodb_table.catalog",
               "aws_lambda_function.enrich"
+            ],
+            "optional_fix_any": [
+              "sku-6"
             ]
           }
         ]
@@ -624,6 +651,9 @@
             "localize_any": [
               "catalogtable",
               "enrichfunction"
+            ],
+            "optional_fix_any": [
+              "sku-6"
             ]
           }
         }

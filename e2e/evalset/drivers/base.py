@@ -19,6 +19,9 @@ class Driver:
         self.pool = ThreadPoolExecutor(max_workers=16)
         self.thread: threading.Thread | None = None
         self._clients: dict[str, object] = {}
+        # Things an action made outside the app's stack, listed before they are made, so the
+        # harness can delete them even if the action fails halfway (see cleanup_out_of_band).
+        self.oob: list[dict] = []
 
     # ── AWS ──
     def aws(self, service: str):
@@ -124,6 +127,45 @@ class Driver:
                 self.aws("sqs").purge_queue(QueueUrl=u)
             except Exception:  # noqa: BLE001  (one purge per 60 s per queue)
                 pass
+
+
+def cleanup_out_of_band(region: str, items: list[dict], clients=None) -> list[str]:
+    """Delete what a driver action made outside the app's stack (a fault's "other team's" Lambda,
+    its role and log group). items: [{"type": "lambda"|"iam_role"|"log_group", "name": ...}].
+    Safe to run twice: a thing already gone counts as cleaned. Returns one line per item."""
+    def client(svc: str):
+        if clients is not None:
+            return clients(svc)
+        import boto3  # noqa: PLC0415
+        return boto3.client(svc, region_name=region)
+
+    out = []
+    order = {"lambda": 0, "log_group": 1, "iam_role": 2}
+    for it in sorted(items, key=lambda x: order.get(x.get("type"), 9)):
+        kind, name = it.get("type"), it.get("name")
+        try:
+            if kind == "lambda":
+                client("lambda").delete_function(FunctionName=name)
+            elif kind == "log_group":
+                client("logs").delete_log_group(logGroupName=name)
+            elif kind == "iam_role":
+                iam = client("iam")
+                for pol in iam.list_attached_role_policies(RoleName=name).get("AttachedPolicies", []):
+                    iam.detach_role_policy(RoleName=name, PolicyArn=pol["PolicyArn"])
+                for pn in iam.list_role_policies(RoleName=name).get("PolicyNames", []):
+                    iam.delete_role_policy(RoleName=name, PolicyName=pn)
+                iam.delete_role(RoleName=name)
+            else:
+                out.append(f"{kind} {name}: unknown kind, left alone")
+                continue
+            out.append(f"{kind} {name}: deleted")
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+            if code in ("ResourceNotFoundException", "NoSuchEntity"):
+                out.append(f"{kind} {name}: already gone")
+            else:
+                out.append(f"{kind} {name}: NOT deleted ({type(exc).__name__}: {exc})"[:300])
+    return out
 
 
 def all_ok(checks: list[bool]) -> bool:
