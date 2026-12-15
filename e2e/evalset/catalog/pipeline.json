@@ -52,7 +52,8 @@
     "records_min": 5,
     "records_max": 20
    },
-   "symptom": "Since today's deploy every uploaded file's pipeline run fails and no result rows appear, not even FAILED ones.",
+   "symptom": "For about 10 minutes every uploaded file's pipeline run fails and no result rows appear, not even FAILED ones.",
+   "symptom_v1": "Since today's deploy every uploaded file's pipeline run fails and no result rows appear, not even FAILED ones.",
    "symptom_check": {
     "failed_min": 3
    },
@@ -151,7 +152,8 @@
     "records_min": 5,
     "records_max": 20
    },
-   "symptom": "Since the deploy about 10 minutes ago, every uploaded file is marked FAILED in the results table.",
+   "symptom": "For about 10 minutes every uploaded file is marked FAILED in the results table.",
+   "symptom_v1": "Since the deploy about 10 minutes ago, every uploaded file is marked FAILED in the results table.",
    "symptom_check": {
     "failed_min": 3
    },
@@ -247,7 +249,8 @@
     "records_min": 5,
     "records_max": 60
    },
-   "symptom": "Since the deploy that tuned the Lambdas, larger uploaded files fail while small ones still go through.",
+   "symptom": "For about 10 minutes larger uploaded files fail while small ones still go through.",
+   "symptom_v1": "Since the deploy that tuned the Lambdas, larger uploaded files fail while small ones still go through.",
    "symptom_check": {
     "failed_min": 3
    },
@@ -305,7 +308,8 @@
     "records_min": 5,
     "records_max": 20
    },
-   "symptom": "Files uploaded in the last 10 minutes never got a result row, not even FAILED. There are no errors anywhere and nobody deployed.",
+   "symptom": "Files uploaded in the last 10 minutes never got a result row, not even FAILED. There are no errors anywhere.",
+   "symptom_v1": "Files uploaded in the last 10 minutes never got a result row, not even FAILED. There are no errors anywhere and nobody deployed.",
    "symptom_check": {
     "unprocessed_min": 3
    },
@@ -375,7 +379,8 @@
     "records_min": 15,
     "records_max": 30
    },
-   "symptom": "Since the catalog table change, file processing is much slower and some files fail in the enrich step.",
+   "symptom": "For about 10 minutes file processing is much slower and some files fail in the enrich step.",
+   "symptom_v1": "Since the catalog table change, file processing is much slower and some files fail in the enrich step.",
    "symptom_check": {
     "failed_min": 2
    },
@@ -476,7 +481,8 @@
     "records_min": 5,
     "records_max": 25
    },
-   "symptom": "Since the cleanup deploy, most uploaded files fail, and even the ones marked DONE never send the 'priced' notification.",
+   "symptom": "For about 10 minutes most uploaded files fail, and even the ones marked DONE never send the 'priced' notification.",
+   "symptom_v1": "Since the cleanup deploy, most uploaded files fail, and even the ones marked DONE never send the 'priced' notification.",
    "symptom_check": {
     "failed_min": 3
    },
@@ -614,7 +620,8 @@
     "records_min": 5,
     "records_max": 20
    },
-   "symptom": "Since the deploy that turned on schema warnings, every uploaded file fails and the validate logs are full of 'deprecated field qty' warnings.",
+   "symptom": "For about 10 minutes every uploaded file fails, and the validate logs are full of 'deprecated field qty' warnings.",
+   "symptom_v1": "Since the deploy that turned on schema warnings, every uploaded file fails and the validate logs are full of 'deprecated field qty' warnings.",
    "symptom_check": {
     "failed_min": 3
    },
@@ -721,7 +728,8 @@
     "records_min": 5,
     "records_max": 20
    },
-   "symptom": "For the last few minutes every uploaded file fails right away. Nobody deployed anything.",
+   "symptom": "For the last few minutes every uploaded file fails right away.",
+   "symptom_v1": "For the last few minutes every uploaded file fails right away. Nobody deployed anything.",
    "symptom_check": {
     "failed_min": 2
    },

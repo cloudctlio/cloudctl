@@ -118,6 +118,8 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 rows.append({"id": c["id"], "iac": c["iac"], "ok": False, "confidence": "-", "why": repr(exc)[:200],
                              "root_cause": ""})
+    print("NOT AN ACCURACY NUMBER: 10 cases written by the rules' author, with an untouched copy as the "
+          "previous IaC. A sanity check only.\n")
     print(f"held-out: {sum(r['ok'] for r in rows)}/{len(rows)} right\n")
     for r in rows:
         print(f"{r['id']} {r['iac']:15} {'OK  ' if r['ok'] else 'MISS'} {r['confidence']:6} {r['why']}")

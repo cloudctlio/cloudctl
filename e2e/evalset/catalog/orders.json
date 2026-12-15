@@ -220,7 +220,8 @@
     "large_ratio": 0.1,
     "get_ratio": 0.75
    },
-   "symptom": "Customers can't place orders: POST /orders returns 500 Internal Server Error. Looking up existing orders still works. It started right after this afternoon's deploy.",
+   "symptom": "Customers can't place orders: POST /orders returns 500 Internal Server Error. Looking up existing orders still works. It started about 10 minutes ago.",
+   "symptom_v1": "Customers can't place orders: POST /orders returns 500 Internal Server Error. Looking up existing orders still works. It started right after this afternoon's deploy.",
    "symptom_check": {
     "post_5xx_ratio_min": 0.5
    },
@@ -325,7 +326,8 @@
     "large_ratio": 0.35,
     "get_ratio": 0.2
    },
-   "symptom": "Two complaints since the last deploy: some orders never complete, and customers whose orders do complete aren't getting their confirmation notifications.",
+   "symptom": "Two complaints in the last 15 minutes: some orders never complete, and customers whose orders do complete aren't getting their confirmation notifications.",
+   "symptom_v1": "Two complaints since the last deploy: some orders never complete, and customers whose orders do complete aren't getting their confirmation notifications.",
    "symptom_check": {
     "dlq_min": 3,
     "processed_unnotified_min": 3
@@ -455,7 +457,8 @@
     "large_ratio": 0.1,
     "get_ratio": 0.2
    },
-   "symptom": "No orders have completed in the last several minutes. New orders are accepted (202) but stay PENDING. Nobody deployed anything today.",
+   "symptom": "No orders have completed in the last several minutes. New orders are accepted (202) but stay PENDING.",
+   "symptom_v1": "No orders have completed in the last several minutes. New orders are accepted (202) but stay PENDING. Nobody deployed anything today.",
    "symptom_check": {
     "queue_visible_min": 20,
     "esm_state": "Disabled"
@@ -528,7 +531,8 @@
     "large_ratio": 0.1,
     "get_ratio": 0.2
    },
-   "symptom": "Since a few minutes ago many POST /orders calls fail with 500, and orders that do get accepted take much longer to complete. It started after today's deploy.",
+   "symptom": "For the last few minutes many POST /orders calls fail with 500, and orders that do get accepted take much longer to complete.",
+   "symptom_v1": "Since a few minutes ago many POST /orders calls fail with 500, and orders that do get accepted take much longer to complete. It started after today's deploy.",
    "symptom_check": {
     "post_5xx_ratio_min": 0.15
    },
@@ -629,7 +633,8 @@
     "large_ratio": 0.1,
     "get_ratio": 0.3
    },
-   "symptom": "Orders still complete, but customers stopped getting confirmation notifications about 10 minutes ago. Nobody deployed anything today.",
+   "symptom": "Orders still complete, but customers stopped getting confirmation notifications about 10 minutes ago.",
+   "symptom_v1": "Orders still complete, but customers stopped getting confirmation notifications about 10 minutes ago. Nobody deployed anything today.",
    "symptom_check": {
     "processed_unnotified_min": 3
    },
@@ -771,7 +776,8 @@
     "large_ratio": 0.1,
     "get_ratio": 0.3
    },
-   "symptom": "For the last couple of minutes many customers get 429 Too Many Requests from the orders API, both when placing and looking up orders. Traffic is normal. Nobody deployed anything.",
+   "symptom": "For the last couple of minutes many customers get 429 Too Many Requests from the orders API, both when placing and looking up orders. Traffic is normal.",
+   "symptom_v1": "For the last couple of minutes many customers get 429 Too Many Requests from the orders API, both when placing and looking up orders. Traffic is normal. Nobody deployed anything.",
    "symptom_check": {
     "status_429_ratio_min": 0.3
    },
@@ -852,7 +858,8 @@
     "large_ratio": 0.1,
     "get_ratio": 0.3
    },
-   "symptom": "Since the deploy about 10 minutes ago, customers aren't getting order confirmation notifications. Orders themselves complete fine and we don't see errors anywhere.",
+   "symptom": "For about 10 minutes customers aren't getting order confirmation notifications. Orders themselves complete fine and we don't see errors anywhere.",
+   "symptom_v1": "Since the deploy about 10 minutes ago, customers aren't getting order confirmation notifications. Orders themselves complete fine and we don't see errors anywhere.",
    "symptom_check": {
     "processed_unnotified_min": 3
    },

@@ -15,8 +15,10 @@ Runs with no model, no cloud account and no IaC binary:
   * --noise adds harmless changes (tags, a raised memory size, a longer log
     retention) as extra change records, to see whether they pull the answer away.
 
-This is not an accuracy number for live use: the faults were known when the
-need rules were written, there is no telemetry, and drift is synthetic.
+NOT AN ACCURACY NUMBER, live or otherwise: the faults were known when the need
+rules were written, there is no telemetry, drift is synthetic and the previous
+IaC is an untouched copy. It is a regression check for the frozen engine. Since
+Dec 15 it no longer reads the answer key to place the synthetic drift.
 
     python e2e/evalset/combined_bench.py [--all-terraform] [--noise] [--out FILE] [--json FILE]
 """
@@ -69,20 +71,20 @@ def _rows(act: str, args: dict, prefix: str) -> list[tuple[str, str, object, obj
 
 
 def _to_tool(tf_addr: str, fault, fm) -> str:
-    """The tool's own address for a Terraform address: from the catalog's port
-    mapping, else the node whose name and kind match."""
-    for g in fault.gt.get("faults", []):
-        tf, ia = g.get("tf_resources") or [], g.get("iac_resources") or []
-        if tf_addr in tf and len(tf) == len(ia):
-            return ia[tf.index(tf_addr)]
+    """The tool's own address for a Terraform address: the node whose name and kind
+    match. (Until Dec 15 this read the answer key's port mapping first.)"""
     if tf_addr in fm.nodes:
         return tf_addr
     rtype, name = tf_addr.split(".", 1)
     want = flowmap.norm_type(rtype)
+    kind = re.split(r"[_.]", want)[-1]
     words = {w for w in re.split(r"[_\-]", name) if w}
     best = None
     for a, t in fm.rtypes.items():
-        if flowmap.norm_type(t) != want:
+        got = flowmap.norm_type(t)
+        # Same type, or the same kind of resource under another tool's service name
+        # (Terraform's apigatewayv2 stage is CDK's apigw stage).
+        if got != want and re.split(r"[_.]", got)[-1] != kind:
             continue
         low = re.sub(r"([a-z])([A-Z])", r"\1 \2", a).lower()
         if words <= set(re.split(r"[^a-z0-9]+", low)):
@@ -229,10 +231,12 @@ def run(all_tf: bool, noise: bool) -> list[dict]:
 
 def summary_md(rows: list[dict], noise: bool) -> str:
     out = ["# Combined investigation: offline check", "",
-           "No model, no cloud account, no IaC binary. The symptom only. Drift for hand-change faults is synthetic "
-           "(from the driver action). Scored with e2e/evalset/score.py.",
-           "This is not a live accuracy number: the need rules were written after reading these faults, and there "
-           "is no telemetry." + (" Noise: harmless extra changes added to every fault." if noise else ""), ""]
+           "**NOT AN ACCURACY NUMBER.** A regression check only: the need rules were written with these faults in "
+           "view, the bench writes each hand change itself (from the driver action) and hands the engine an "
+           "untouched copy of the app as the previous IaC, and there is no telemetry. Hint-free numbers come only "
+           "from `evalset.py engines` rows marked hint-free.", "",
+           "No model, no cloud account, no IaC binary. The symptom only. Scored with e2e/evalset/score.py."
+           + (" Noise: harmless extra changes added to every fault." if noise else ""), ""]
     for var in dict.fromkeys(r["variant"] for r in rows):
         sel = [r for r in rows if r["variant"] == var]
         faulty = [r for r in sel if r.get("kinds") and r["id"][1:] != "00"]

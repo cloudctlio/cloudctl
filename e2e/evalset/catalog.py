@@ -21,6 +21,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+import hintfree
+
 HERE = Path(__file__).resolve().parent
 APPS = HERE / "apps"
 CATALOG = HERE / "catalog"
@@ -326,6 +328,8 @@ def check_fault(fault: Fault) -> list[str]:
     for dc in gt.get("decoys", []):
         for rx in dc.get("root_cause_all", []):
             re.compile(rx, re.I)
+    # The symptom is all an engine is told: no word about a deploy or hand change, no changed part named.
+    errs += [f"symptom {p}" for p in hintfree.symptom_problems(getattr(fault, "raw", None) or d)]
     return errs
 
 

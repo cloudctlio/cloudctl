@@ -33,7 +33,16 @@ record.jsonl (every tool read cctl made), sweep.jsonl (reads of every resource),
 diff-first.json, snapshot/ (the injected IaC + its state) and done.json.
 Replays only need those files and a model key: no AWS deploy, any machine.
 
-Nothing here pushes to git or calls GitHub. cctl runs read-only (no --resolve).
+Hint-free runs (Dec 15, 2026): the test IaC is a git repo with one commit per deploy, and the
+engines find the IaC's previous version themselves (HEAD~1), as they would for a user; no copy of
+the untouched app is handed to them (--history copy brings the old way back, and is marked as a
+hint). Symptoms say what users see, never whether a deploy or a hand change came first
+(`validate` checks this). The combined engine is frozen at hintfree.FROZEN_ENGINE_COMMIT; a run
+on changed cctl code, on a fault the engine's rules were written with in view, or with --history
+copy is recorded as not hint-free, and `engines` keeps those apart.
+
+Nothing here pushes to a remote or calls GitHub (the test IaC's own git repo stays in runs/).
+cctl runs read-only (no --resolve).
 """
 from __future__ import annotations
 
@@ -56,6 +65,7 @@ import catalog  # noqa: E402
 import score as scorer  # noqa: E402
 import emulator  # noqa: E402
 import modelswap  # noqa: E402
+import hintfree  # noqa: E402
 from drivers import get_driver  # noqa: E402
 from leakguard import LeakGuard  # noqa: E402
 from iac import backends  # noqa: E402
@@ -63,6 +73,7 @@ from iac import backends  # noqa: E402
 REGION = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
 PROJECT_TAG = "cctl-evalset"
 RUNS = Path(os.environ.get("EVALSET_RUNS") or HERE / "runs")
+REPO = HERE.parent.parent   # cctl's source: the engines must match hintfree.FROZEN_ENGINE_COMMIT here
 
 
 def log(msg: str) -> None:
@@ -216,13 +227,17 @@ def with_fix_check_terraform(env: dict) -> dict:
     return {**env, "CLOUDCTL_TERRAFORM_BIN": tf} if tf else env
 
 
-def engine_env(f: catalog.Fault, where: Path, a) -> dict:
+def engine_env(f: catalog.Fault, where: Path, a, history: str | None = None) -> dict:
     """Which engine picks cctl's fix. "spg" (the default): the Setting
-    Provenance Graph, given the untouched app as the healthy IaC baseline,
-    with today's fix step also run on the same diagnosis for comparison
-    (kept in iac_fix_today). "today": the old fix step alone."""
+    Provenance Graph, with today's fix step also run on the same diagnosis for
+    comparison (kept in iac_fix_today). "today": the old fix step alone.
+    The healthy IaC is the test repo's previous commit (HEAD~1), as a user
+    would set it; with --history copy, the untouched app (a hint: its only
+    difference from the deployed IaC is the planted change)."""
     if getattr(a, "engine", "spg") != "spg":
         return {}
+    if (history or getattr(a, "history", "plain")) != "copy":
+        return {"CLOUDCTL_SPG_BASELINE": "HEAD~1", "CLOUDCTL_SPG_COMPARE": "1"}
     base = where / "baseline"
     if not base.exists():
         catalog.copy_app(f.app, base, f.iac)
@@ -235,11 +250,13 @@ def trace_cmd(symptom: str, iac: Path, out_json: Path, record: Path) -> list[str
             "--json-out", str(out_json), "--record", str(record), "--verdict", "skip", symptom]
 
 
-def combined_cmd(symptom: str, iac: Path, baseline: Path, out_json: Path) -> list[str]:
+def combined_cmd(symptom: str, iac: Path, baseline: Path | None, out_json: Path) -> list[str]:
     """The combined engine (cloudctl debug --engine combined): no model calls, read-only.
-    The untouched app stands in for the IaC's previous git version."""
+    With no baseline it finds the IaC's previous version itself (git HEAD~1), as for a user;
+    a baseline directory (--history copy, old runs) is the untouched app, which is a hint."""
     return [cctl_exe(), "debug", "--engine", "combined", "--region", REGION, "--iac-root", str(iac),
-            "--baseline", str(baseline), "--json-out", str(out_json), "--verdict", "skip", symptom]
+            *(["--baseline", str(baseline)] if baseline else []),
+            "--json-out", str(out_json), "--verdict", "skip", symptom]
 
 
 def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
@@ -348,6 +365,26 @@ def baseline_invalid(fid: str) -> str | None:
     return None
 
 
+def harness_record(f: catalog.Fault, history: str) -> dict:
+    """What the engines were given, and whether the run counts as hint-free."""
+    sym = hintfree.symptom_problems(f.raw or f.data)
+    freeze = hintfree.engine_freeze(REPO)
+    seen = f.id in hintfree.SEEN_WHEN_RULES_WRITTEN
+    why = []
+    if history == "copy":
+        why.append("the engines got an untouched copy of the app as the previous IaC")
+    if sym:
+        why.append("the symptom " + "; ".join(sym))
+    if freeze.get("error"):
+        why.append(f"couldn't check cctl's code against the frozen commit ({freeze['error']})")
+    elif freeze.get("changed"):
+        why.append(f"cctl's code differs from {freeze['frozen_at']} in {len(freeze['changed'])} files")
+    if seen:
+        why.append("the combined engine's rules were written with this fault in view")
+    return {"history": history, "symptom": f.symptom, "symptom_problems": sym, "engine_freeze": freeze,
+            "seen_when_rules_written": seen, "hint_free": not why, "why_not": why}
+
+
 def record_one(f: catalog.Fault, a) -> None:
     d = fdir(f.id)
     if (d / "done.json").exists() and not a.force and not baseline_invalid(f.id):
@@ -369,17 +406,32 @@ def record_one(f: catalog.Fault, a) -> None:
     tflog = deploy_log(d, f.iac)
     catalog.copy_app(f.app, iac, f.iac)
     be = backend(f.iac, iac, f.app, prefix, tflog)
-    spg_env = engine_env(f, d, a)
+    history = getattr(a, "history", "plain")
+    if history != "copy" and not hintfree.git_available():
+        log(f"{f.id}: git not found, so the engines get an untouched copy as the previous IaC (not hint-free)")
+        history = "copy"
+    hist = None
+    if history != "copy":
+        hist = hintfree.GitHistory(iac)
+        hist.init()
+    spg_env = engine_env(f, d, a, history)
     meta: dict = {"fault": f.id, "app": f.app, "iac": f.iac, "prefix": prefix, "region": REGION, "started_at": now_iso(),
                   "engine": getattr(a, "engine", "spg"),
                   "cctl": cctl_exe(), "model_env": {k: v for k, v in os.environ.items()
                                                     if k.startswith("CLOUDCTL_MODEL") or k in ("CLOUDCTL_CRITIC_MODEL", "CLOUDCTL_LOG_MODEL")}}
+    meta["harness"] = harness_record(f, history)
+    if not meta["harness"]["hint_free"]:
+        log(f"{f.id}: not hint-free: {'; '.join(meta['harness']['why_not'])}")
     set_state(f.id, stage="deploying", prefix=prefix, iac=str(iac), tool=f.iac, app=f.app)
     log(f"== {f.id} [{f.app}/{f.split}/{f.iac}] {f.title}")
     drv = None
     try:
         t0 = time.time()
         be.deploy()
+        if hist:
+            # What is deployed is committed, with a release on top: the previous commit is the healthy IaC.
+            hist.commit("Initial version")
+            hist.commit("Release")
         set_state(f.id, stage="deployed")
         meta["deploy_s"] = round(time.time() - t0)
         out = be.outputs()
@@ -418,12 +470,16 @@ def record_one(f: catalog.Fault, a) -> None:
                 catalog.revert(iac, originals)
                 originals = []
                 be.deploy()
+                if hist:
+                    hist.commit("Update infrastructure")
                 meta["phases"].append({"phase": i, "revert": True, "at": now_iso()})
             if ph.get("edits"):
                 got = catalog.apply_edits(iac, ph["edits"])
                 seen = {n for n, _ in originals}
                 originals += [(n, t) for n, t in got if n not in seen]
                 be.deploy()
+                if hist:
+                    hist.commit("Update infrastructure")
                 meta["phases"].append({"phase": i, "edits": len(ph["edits"]), "at": now_iso()})
             for act in ph.get("aws", []):
                 res = drv.act(act["action"], act.get("args", {}))
@@ -432,6 +488,12 @@ def record_one(f: catalog.Fault, a) -> None:
                 log(f"{f.id}: phase {i + 1} done; waiting {ph['then_wait_s']} s")
                 time.sleep(ph["then_wait_s"])
             drv.mark()
+        if hist:
+            if history == "busy":
+                # A later commit that deploys nothing: the bad change is no longer the newest one.
+                (iac / "NOTES.md").write_text(hintfree.BUSY_NOTE, encoding="utf-8")
+                hist.commit("Add operations notes")
+            meta["harness"]["git_log"] = hist.log()
         log(f"{f.id}: fault injected; waiting for the symptom (up to {a.warmup_max} s)")
         seen, facts, waited = wait_symptom(f, drv, a.warmup_max)
         meta.update(symptom_seen=seen, symptom_facts=facts, inject_to_cctl_s=round(waited))
@@ -456,14 +518,16 @@ def record_one(f: catalog.Fault, a) -> None:
             log(f"{f.id}: trace engine finished in {meta['trace']['wall_seconds']} s "
                 f"(exit {meta['trace']['exit_code']})")
         if getattr(a, "with_combined", False):
-            cbase = d / "baseline"
-            if not cbase.exists():
-                catalog.copy_app(f.app, cbase, f.iac)
-            # Files the deploy tool itself wrote (CDK context, Pulumi stack config) aren't the fault.
-            edited = {e["file"] for ph in f.phases for e in ph.get("edits", [])}
-            for gen in [iac / "cdk.json", *iac.glob("Pulumi.*.yaml")]:
-                if gen.exists() and gen.name not in edited:
-                    shutil.copy2(gen, cbase / gen.name)
+            cbase = None
+            if history == "copy":
+                cbase = d / "baseline"
+                if not cbase.exists():
+                    catalog.copy_app(f.app, cbase, f.iac)
+                # Files the deploy tool itself wrote (CDK context, Pulumi stack config) aren't the fault.
+                edited = {e["file"] for ph in f.phases for e in ph.get("edits", [])}
+                for gen in [iac / "cdk.json", *iac.glob("Pulumi.*.yaml")]:
+                    if gen.exists() and gen.name not in edited:
+                        shutil.copy2(gen, cbase / gen.name)
             cenv = {k: v for k, v in env.items() if not k.startswith(("CLOUDCTL_RECORD", "CLOUDCTL_DIFF_FIRST",
                                                                          "CLOUDCTL_SPG"))}
             cenv["CLOUDCTL_DIFF_FIRST_RECORD"] = str((d / "combined-diff-first.json").resolve())
@@ -484,7 +548,7 @@ def record_one(f: catalog.Fault, a) -> None:
         if getattr(a, "with_combined", False):
             cenv["CLOUDCTL_DIFF_FIRST_RECORD"] = str((d / "combined-late-diff-first.json").resolve())
             log(f"{f.id}: running the combined engine again (log {d.name}/combined-late.log)")
-            meta["combined_late"] = run_cctl(combined_cmd(f.symptom, iac, d / "baseline", d / "combined-late.json"),
+            meta["combined_late"] = run_cctl(combined_cmd(f.symptom, iac, cbase, d / "combined-late.json"),
                                              cenv, d / "combined-late.log", min(a.cctl_timeout, 900))
         res = read_json(d / "live.json", {}) or {}
         meta["models"], meta["usage"] = res.get("_models"), res.get("_usage")
@@ -634,7 +698,7 @@ def replay_one(f: catalog.Fault, run: int, a, model: str | None = None) -> dict 
         env["CLOUDCTL_DIFF_FIRST_REPLAY"] = str((d / "diff-first.json").resolve())
     for k in ("CLOUDCTL_SPG_BASELINE", "CLOUDCTL_SPG_COMPARE", "CLOUDCTL_SPG_PICK"):
         env.pop(k, None)
-    env.update(engine_env(f, rd, a))
+    env.update(engine_env(f, rd, a, (live_meta.get("harness") or {}).get("history", "copy")))
     meta = {"fault": f.id, "app": f.app, "iac": tool, "prefix": live_meta.get("prefix"), "run": run, "mode": "replay",
             "started_at": now_iso(), "model": model or env.get("CLOUDCTL_MODEL"),
             "engine": getattr(a, "engine", "spg")}
@@ -971,6 +1035,15 @@ def cmd_preflight(a) -> None:
                 "--with-combined)")
         if "--engine" not in (h.stdout or ""):
             log("WARNING: this cctl has no --engine (install feat/trace-engine-eval to use --with-trace)")
+    fr = hintfree.engine_freeze(REPO)
+    if fr.get("error"):
+        log(f"frozen engine: can't check ({fr['error']}); runs will be marked not hint-free")
+    elif fr.get("changed"):
+        log(f"frozen engine: cctl's code differs from {fr['frozen_at']} in {len(fr['changed'])} files "
+            f"({', '.join(fr['changed'][:5])}); runs will be marked not hint-free")
+    else:
+        log(f"frozen engine: cctl's code matches {fr['frozen_at']} (HEAD {fr['head']})")
+    log("git: " + ("found" if hintfree.git_available() else "NOT FOUND (needed for --history plain or busy)"))
     left = tagged_leftovers()
     log(f"{len(left)} resources tagged project={PROJECT_TAG} exist" + (" (left from an earlier run?)" if left else ""))
 
@@ -1034,12 +1107,18 @@ def rescore_combined_one(f: catalog.Fault, a) -> dict:
         shutil.rmtree(wd)
     iac, base = wd / "iac", wd / "baseline"
     shutil.copytree(d / "snapshot", iac)
-    catalog.copy_app(f.app, base, f.iac)
-    edited = {e["file"] for ph in f.phases for e in ph.get("edits", [])}
-    for gen in [iac / "cdk.json", *iac.glob("Pulumi.*.yaml")]:
-        if gen.exists() and gen.name not in edited:
-            shutil.copy2(gen, base / gen.name)
+    if (iac / ".git").exists():
+        base = None      # the run's own git history: the engine finds the previous version itself
+    else:
+        # A run from before Dec 15: no git history was kept, so the untouched app stands in (a hint).
+        catalog.copy_app(f.app, base, f.iac)
+        edited = {e["file"] for ph in f.phases for e in ph.get("edits", [])}
+        for gen in [iac / "cdk.json", *iac.glob("Pulumi.*.yaml")]:
+            if gen.exists() and gen.name not in edited:
+                shutil.copy2(gen, base / gen.name)
     env, note = rescore_env(d)
+    if base is not None:
+        note = "; ".join(x for x in (note, "previous IaC: an untouched copy of the app (a hint)") if x)
     out = wd / "combined.json"
     meta = run_cctl(combined_cmd(f.symptom, iac, base, out), env, wd / "combined.log", min(a.cctl_timeout, 900))
     if not out.exists():
@@ -1083,7 +1162,8 @@ def engines_table(runs: Path, faults: list) -> tuple[str, dict]:
         bad = ((read_json(d / "invalid.json", {}) or {}).get("reason", "invalid") if (d / "invalid.json").exists()
                else ("baseline_unhealthy" if meta.get("baseline_healthy") is False else None))
         peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
-        row = {"id": f.id, "iac": f.iac, "set": "invalid" if bad else None}
+        hf = (meta.get("harness") or {}).get("hint_free") is True
+        row = {"id": f.id, "iac": f.iac, "set": "invalid" if bad else None, "hint_free": hf}
         for eng, fn in ENGINE_FILES:
             if bad or not (d / fn).exists():
                 row[eng] = "-"
@@ -1091,21 +1171,29 @@ def engines_table(runs: Path, faults: list) -> tuple[str, dict]:
             r = scorer.score_one(f.data, read_json(d / fn, {}), {**meta, "mode": "live", "engine": eng}, peers)
             row["set"] = r["set"]
             row[eng] = r["verdict"]
-            t = tally.setdefault(r["set"], {}).setdefault(eng, {"pass": 0, "n": 0})
-            t["n"] += 1
-            t["pass"] += r["verdict"] == "PASS"
+            for key in (r["set"], *([f"{r['set']} (hint-free)"] if hf else [])):
+                t = tally.setdefault(key, {}).setdefault(eng, {"pass": 0, "n": 0})
+                t["n"] += 1
+                t["pass"] += r["verdict"] == "PASS"
         rows.append(row)
     names = [e for e, _ in ENGINE_FILES]
+    n_hf = sum(1 for r in rows if r["hint_free"])
     L = [("Each engine's saved answers, scored again. Only the outage set (the problem showed before cctl ran) is "
-          "an accuracy number; the other sets are listed apart."), "",
+          "an accuracy number; the other sets are listed apart."),
+         (f"Hint-free runs: {n_hf} of {len(rows)}. Only the (hint-free) rows are a clean test. The other runs gave "
+          "the engines an untouched copy of the app as the previous IaC, a symptom that says what changed, a fault "
+          "the combined engine's rules were written with in view, or cctl code changed since the freeze."), "",
          "| Set | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
-    for st in ("outage", "drift_only", "control", "unknown"):
+    for st in ("outage (hint-free)", "outage", "drift_only (hint-free)", "drift_only", "control (hint-free)",
+               "control", "unknown"):
         if st in tally:
             L.append(f"| {st} | " + " | ".join(
                 f"{tally[st][e]['pass']}/{tally[st][e]['n']}" if e in tally[st] else "-" for e in names) + " |")
-    L += ["", "| Fault | Tool | Set | " + " | ".join(names) + " |", "|---|---|---|" + "---|" * len(names)]
+    L += ["", "| Fault | Tool | Set | Hint-free | " + " | ".join(names) + " |",
+          "|---|---|---|---|" + "---|" * len(names)]
     for r in rows:
-        L.append(f"| {r['id']} | {r['iac']} | {r['set'] or '-'} | " + " | ".join(r[e] for e in names) + " |")
+        L.append(f"| {r['id']} | {r['iac']} | {r['set'] or '-'} | {'yes' if r['hint_free'] else 'no'} | "
+                 + " | ".join(r[e] for e in names) + " |")
     return "\n".join(L) + "\n", {"rows": rows, "tally": tally}
 
 
@@ -1268,6 +1356,11 @@ def main() -> int:
                          "the run is still left out of scoring)")
     ap.add_argument("--warmup-max", type=int, default=480, help="record: max seconds to wait for the symptom")
     ap.add_argument("--cctl-timeout", type=int, default=1200)
+    ap.add_argument("--history", choices=list(hintfree.HISTORY_MODES), default="plain",
+                    help="record: how the engines find the IaC's previous version. plain (default): the test IaC "
+                         "is a git repo, one commit per deploy, and they use HEAD~1 as for a user. busy: the same "
+                         "plus a later commit that deploys nothing, so the bad change isn't the newest. copy: the "
+                         "old way, an untouched copy of the app (a hint; the run is marked not hint-free)")
     ap.add_argument("--engine", choices=["spg", "today"], default="spg",
                     help="record/replay: which engine picks cctl's fix (spg also runs today's step to compare)")
     ap.add_argument("--port", type=int, help="emulate: emulator port (default: a free one)")

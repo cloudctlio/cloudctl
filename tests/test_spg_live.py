@@ -86,10 +86,19 @@ def test_diff_first_hands_drift_to_the_engine_without_monitors():
     assert drift[0]["fields"] == [{"field": "Timeout", "expected": 30, "live": 3}]
 
 
-def test_harness_gives_the_engine_the_untouched_app(tmp_path):
+def test_harness_gives_the_engine_the_previous_commit(tmp_path):
+    """Hint-free default: the engine finds the IaC's previous version in git, as for a user."""
     import evalset  # noqa: PLC0415
     f = next(x for x in catalog.load() if x.id == "w02")
     env = evalset.engine_env(f, tmp_path, SimpleNamespace(engine="spg"))
+    assert env == {"CLOUDCTL_SPG_BASELINE": "HEAD~1", "CLOUDCTL_SPG_COMPARE": "1"}
+
+
+def test_copy_history_still_gives_the_untouched_app(tmp_path):
+    """--history copy (old runs; a hint): the untouched app as the previous IaC."""
+    import evalset  # noqa: PLC0415
+    f = next(x for x in catalog.load() if x.id == "w02")
+    env = evalset.engine_env(f, tmp_path, SimpleNamespace(engine="spg", history="copy"))
     base = Path(env["CLOUDCTL_SPG_BASELINE"])
     assert env["CLOUDCTL_SPG_COMPARE"] == "1" and (base / "network.tf").exists()
     assert "from_port         = 443" in (base / "network.tf").read_text(encoding="utf-8")

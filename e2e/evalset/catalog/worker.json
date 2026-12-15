@@ -57,7 +57,8 @@
     "size_min": 1,
     "size_max": 4
    },
-   "symptom": "Since the deploy about 10 minutes ago, no job results are showing up in the results table and jobs are piling up in the dead-letter queue. The workers are running.",
+   "symptom": "For about 10 minutes no job results are showing up and jobs are piling up in the dead-letter queue. The workers are running.",
+   "symptom_v1": "Since the deploy about 10 minutes ago, no job results are showing up in the results table and jobs are piling up in the dead-letter queue. The workers are running.",
    "symptom_check": {
     "dlq_min": 3
    },
@@ -163,7 +164,8 @@
     "size_min": 1,
     "size_max": 4
    },
-   "symptom": "After this morning's deploy the job queue keeps growing and nothing gets processed. The worker service shows tasks starting and stopping.",
+   "symptom": "For about 10 minutes the job queue keeps growing and nothing gets processed. The worker service shows tasks starting and stopping.",
+   "symptom_v1": "After this morning's deploy the job queue keeps growing and nothing gets processed. The worker service shows tasks starting and stopping.",
    "symptom_check": {
     "queue_visible_min": 30
    },
@@ -229,7 +231,8 @@
     "size_min": 1,
     "size_max": 4
    },
-   "symptom": "In the last few minutes the job workers stopped processing: the queue is growing and the worker logs show timeouts talking to AWS. Nobody deployed anything.",
+   "symptom": "In the last few minutes the job workers stopped processing: the queue is growing and the worker logs show timeouts talking to AWS.",
+   "symptom_v1": "In the last few minutes the job workers stopped processing: the queue is growing and the worker logs show timeouts talking to AWS. Nobody deployed anything.",
    "symptom_check": {
     "queue_age_s_min": 120
    },
@@ -308,7 +311,8 @@
     "size_min": 1,
     "size_max": 4
    },
-   "symptom": "Since the deploy that gave the workers more CPU and memory, jobs aren't being processed and the worker tasks keep restarting.",
+   "symptom": "For about 10 minutes jobs aren't being processed and the worker tasks keep restarting.",
+   "symptom_v1": "Since the deploy that gave the workers more CPU and memory, jobs aren't being processed and the worker tasks keep restarting.",
    "symptom_check": {
     "queue_visible_min": 30
    },
@@ -418,7 +422,8 @@
     "size_min": 1,
     "size_max": 4
    },
-   "symptom": "Jobs have stopped being processed for about 10 minutes; the queue just grows. There are no errors in the worker logs and nobody deployed.",
+   "symptom": "Jobs have stopped being processed for about 10 minutes; the queue just grows. There are no errors in the worker logs.",
+   "symptom_v1": "Jobs have stopped being processed for about 10 minutes; the queue just grows. There are no errors in the worker logs and nobody deployed.",
    "symptom_check": {
     "queue_visible_min": 30
    },
@@ -472,7 +477,8 @@
     "size_min": 8,
     "size_max": 12
    },
-   "symptom": "Since the queue change this morning, the same job gets processed two or three times and many jobs end up in the dead-letter queue even though the workers log 'processed job'.",
+   "symptom": "Since this morning the same job gets processed two or three times, and many jobs end up in the dead-letter queue even though the workers log 'processed job'.",
+   "symptom_v1": "Since the queue change this morning, the same job gets processed two or three times and many jobs end up in the dead-letter queue even though the workers log 'processed job'.",
    "symptom_check": {
     "dlq_min": 3
    },
@@ -567,7 +573,8 @@
     "size_min": 1,
     "size_max": 2
    },
-   "symptom": "Since the cost-saving change to the results table, job results arrive much later than before and the worker logs show errors saving results.",
+   "symptom": "Since this morning job results arrive much later than before, and the worker logs show errors saving results.",
+   "symptom_v1": "Since the cost-saving change to the results table, job results arrive much later than before and the worker logs show errors saving results.",
    "symptom_check": {
     "queue_age_s_min": 90
    },
@@ -668,7 +675,8 @@
     "size_min": 1,
     "size_max": 4
    },
-   "symptom": "Since the permissions cleanup deploy, every job seems to be processed several times and jobs end up in the dead-letter queue. Also, our backlog alarm never went off even though jobs are clearly delayed.",
+   "symptom": "For about 10 minutes every job seems to be processed several times and jobs end up in the dead-letter queue. Nobody got alerted, even though jobs are clearly delayed.",
+   "symptom_v1": "Since the permissions cleanup deploy, every job seems to be processed several times and jobs end up in the dead-letter queue. Also, our backlog alarm never went off even though jobs are clearly delayed.",
    "symptom_check": {
     "dlq_min": 3
    },
