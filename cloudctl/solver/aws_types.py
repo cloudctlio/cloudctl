@@ -390,16 +390,28 @@ class AwsModel:
     # ── build all goals ─────────────────────────────────────────────────────
     def build(self):
         F = self.F
+        per_route = self.c.metrics.get("route_rps") or {}
+        total = self.c.metrics.get("api_total_rps")   # live: only the API's total is measured
+        split = []
         for fn, info in self.c.code.items():
             if info.entry != "http":
                 continue
             for key, calls in info.routes.items():
-                lo, hi = self.c.metrics["route_rps"].get(key, (0.0, 0.0))
-                rate = F.interval(f"metric:request_rate[{key}]", lo, hi)
+                if key in per_route or total is None:
+                    lo, hi = per_route.get(key, (0.0, 0.0))
+                    rate = F.interval(f"metric:request_rate[{key}]", lo, hi)
+                else:
+                    # Split across routes unknown: any split whose sum matches the measured total.
+                    rate = z3.Real(f"request_rate[{key}]")
+                    F.hard.append(rate >= 0)
+                    split.append(rate)
                 self.goals[f"request {key}"] = z3.And(
                     self.http_reach(key, fn, rate), self.fn_ok(fn, rate),
                     self.duration(fn, "max") <= APIGW_SYNC_LIMIT_S,
                     self.calls_ok(fn, calls, rate, z3.RealVal(0)))
+        if split:
+            t = F.interval("metric:api_requests_per_s", total[0], total[1])
+            F.hard.append(z3.Sum(split) == t)
         # Consumers nothing in the app feeds are entries of their own (their source is outside the app).
         fed = {c.service for info in self.c.code.values() for cs in list(info.routes.values()) + [info.calls]
                for c in cs}

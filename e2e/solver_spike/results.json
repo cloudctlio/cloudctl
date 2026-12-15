@@ -1,5 +1,5 @@
 {
- "wall_seconds": 3.42,
+ "wall_seconds": 3.25,
  "results": [
   {
    "id": "o00",
@@ -27,8 +27,8 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.112,
-     "solve": 0.035
+     "build": 0.045,
+     "solve": 0.018
     },
     "score": "right (quiet)"
    },
@@ -56,8 +56,8 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.058,
-     "solve": 0.017
+     "build": 0.057,
+     "solve": 0.012
     },
     "score": "right (quiet)"
    }
@@ -132,10 +132,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.031,
-     "solve": 0.019,
-     "fixes": 0.112,
-     "total": 0.161
+     "build": 0.034,
+     "solve": 0.021,
+     "fixes": 0.101,
+     "total": 0.155
     },
     "score": "tied (right one among 5)"
    },
@@ -209,10 +209,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.058,
-     "solve": 0.018,
-     "fixes": 0.101,
-     "total": 0.224
+     "build": 0.062,
+     "solve": 0.014,
+     "fixes": 0.093,
+     "total": 0.197
     },
     "score": "right"
    }
@@ -261,10 +261,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.03,
-     "solve": 0.027,
-     "fixes": 0.024,
-     "total": 0.081
+     "build": 0.019,
+     "solve": 0.017,
+     "fixes": 0.022,
+     "total": 0.059
     },
     "score": "right"
    },
@@ -312,10 +312,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.048,
-     "solve": 0.012,
+     "build": 0.038,
+     "solve": 0.014,
      "fixes": 0.02,
-     "total": 0.105
+     "total": 0.098
     },
     "score": "right"
    }
@@ -362,10 +362,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.023,
+     "build": 0.02,
      "solve": 0.012,
      "fixes": 0.015,
-     "total": 0.051
+     "total": 0.047
     },
     "score": "right"
    },
@@ -412,9 +412,9 @@
     "n_settings": 48,
     "seconds": {
      "build": 0.039,
-     "solve": 0.011,
-     "fixes": 0.017,
-     "total": 0.093
+     "solve": 0.01,
+     "fixes": 0.018,
+     "total": 0.098
     },
     "score": "right"
    }
@@ -464,10 +464,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.022,
-     "solve": 0.012,
-     "fixes": 0.018,
-     "total": 0.051
+     "build": 0.021,
+     "solve": 0.013,
+     "fixes": 0.019,
+     "total": 0.053
     },
     "score": "right"
    },
@@ -517,10 +517,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.054,
-     "solve": 0.014,
-     "fixes": 0.024,
-     "total": 0.118
+     "build": 0.041,
+     "solve": 0.011,
+     "fixes": 0.022,
+     "total": 0.101
     },
     "score": "right"
    }
@@ -567,9 +567,9 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.021,
+     "build": 0.02,
      "solve": 0.011,
-     "fixes": 0.013,
+     "fixes": 0.014,
      "total": 0.045
     },
     "score": "right"
@@ -616,10 +616,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.044,
+     "build": 0.04,
      "solve": 0.011,
-     "fixes": 0.017,
-     "total": 0.103
+     "fixes": 0.016,
+     "total": 0.093
     },
     "score": "right"
    }
@@ -684,10 +684,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.025,
-     "solve": 0.022,
-     "fixes": 0.046,
-     "total": 0.093
+     "build": 0.026,
+     "solve": 0.018,
+     "fixes": 0.032,
+     "total": 0.075
     },
     "score": "right"
    },
@@ -753,10 +753,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.06,
-     "solve": 0.025,
-     "fixes": 0.051,
-     "total": 0.18
+     "build": 0.038,
+     "solve": 0.021,
+     "fixes": 0.037,
+     "total": 0.124
     },
     "score": "right"
    }
@@ -803,10 +803,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.032,
-     "solve": 0.018,
-     "fixes": 0.022,
-     "total": 0.072
+     "build": 0.021,
+     "solve": 0.012,
+     "fixes": 0.015,
+     "total": 0.048
     },
     "score": "right"
    },
@@ -852,10 +852,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.061,
-     "solve": 0.018,
-     "fixes": 0.024,
-     "total": 0.145
+     "build": 0.038,
+     "solve": 0.011,
+     "fixes": 0.017,
+     "total": 0.1
     },
     "score": "right"
    }
@@ -909,10 +909,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.019,
-     "solve": 0.011,
-     "fixes": 0.023,
-     "total": 0.053
+     "build": 0.021,
+     "solve": 0.012,
+     "fixes": 0.026,
+     "total": 0.059
     },
     "score": "tied (right one among 2)"
    },
@@ -965,10 +965,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.036,
-     "solve": 0.01,
-     "fixes": 0.027,
-     "total": 0.097
+     "build": 0.04,
+     "solve": 0.011,
+     "fixes": 0.029,
+     "total": 0.108
     },
     "score": "right"
    }
@@ -1017,10 +1017,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.019,
-     "solve": 0.017,
-     "fixes": 0.015,
-     "total": 0.051
+     "build": 0.022,
+     "solve": 0.019,
+     "fixes": 0.017,
+     "total": 0.058
     },
     "score": "right"
    },
@@ -1068,10 +1068,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.036,
-     "solve": 0.013,
-     "fixes": 0.017,
-     "total": 0.09
+     "build": 0.04,
+     "solve": 0.015,
+     "fixes": 0.018,
+     "total": 0.103
     },
     "score": "right"
    }
@@ -1163,10 +1163,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.019,
-     "solve": 0.012,
-     "fixes": 0.083,
-     "total": 0.114
+     "build": 0.034,
+     "solve": 0.02,
+     "fixes": 0.104,
+     "total": 0.158
     },
     "score": "right"
    },
@@ -1257,10 +1257,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.036,
-     "solve": 0.012,
-     "fixes": 0.09,
-     "total": 0.163
+     "build": 0.065,
+     "solve": 0.014,
+     "fixes": 0.127,
+     "total": 0.235
     },
     "score": "right"
    }
@@ -1312,10 +1312,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.019,
-     "solve": 0.013,
-     "fixes": 0.03,
-     "total": 0.062
+     "build": 0.021,
+     "solve": 0.014,
+     "fixes": 0.032,
+     "total": 0.067
     },
     "score": "right"
    },
@@ -1366,10 +1366,10 @@
     "n_facts": 58,
     "n_settings": 48,
     "seconds": {
-     "build": 0.036,
-     "solve": 0.012,
-     "fixes": 0.032,
-     "total": 0.105
+     "build": 0.039,
+     "solve": 0.014,
+     "fixes": 0.033,
+     "total": 0.112
     },
     "score": "right"
    }

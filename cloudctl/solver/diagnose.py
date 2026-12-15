@@ -75,6 +75,18 @@ def _minimize(s, lits, goal_lit):
     return core
 
 
+def _minimize_all(s, lits, goal_lits):
+    core = list(lits)
+    i = 0
+    while i < len(core):
+        trial = core[:i] + core[i + 1:]
+        if s.check(trial + list(goal_lits)) == z3.unsat:
+            core = trial
+        else:
+            i += 1
+    return core
+
+
 def _revert(snap: Snapshot, base: Snapshot, srcs: list[tuple]) -> Snapshot:
     out = snap.clone()
     for src in srcs:
@@ -130,6 +142,16 @@ def diagnose(snap: Snapshot, metrics: dict, targets: dict, baseline: Snapshot | 
             core = [c for c in s.unsat_core() if str(c) != str(gl)]
             mus = _minimize(s, core, gl)
             rep.causes[g] = [F.fact_of(c).describe() for c in mus]
+    if rep.healthy and len(goal_lits) > 1:
+        # Checks can share unknowns (e.g. how traffic splits across routes): each may pass
+        # alone while no single world passes them all.
+        allg = list(goal_lits.values())
+        if s.check(lits + allg) == z3.unsat:
+            rep.healthy = False
+            rep.failing.append("all checks together")
+            core = [c for c in s.unsat_core() if str(c) not in {str(g) for g in allg}]
+            mus = _minimize_all(s, core, allg)
+            rep.causes["all checks together"] = [F.fact_of(c).describe() for c in mus]
     t2 = time.perf_counter()
     if rep.healthy:
         rep.seconds = {"build": round(t1 - t0, 3), "solve": round(t2 - t1, 3)}

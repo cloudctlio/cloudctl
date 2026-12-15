@@ -38,3 +38,30 @@ def test_history_breaks_ties_and_revert_passes():
     rep = diagnose(build(f), metrics_for(f["load"]), TARGETS, baseline=snapshot_from_terraform(APP))
     assert rep.answer == ["aws_apigatewayv2_route.get_order.route_key"]
     assert rep.revert_check == "passes"
+
+
+def _live(fid):
+    from solver_fake_aws import FakeAws
+
+    from cloudctl.solver.live_snapshot import metrics_from_cloudwatch, snapshot_from_aws
+
+    f = _fault(fid)
+    snap = build(f)
+    code = {p.name: p.read_text() for p in (APP / "src").glob("*.py")}
+    dp = {"cctl-ev-orders-api": {"Average": 55, "Maximum": 300, "SampleCount": 100},
+          "cctl-ev-orders-worker": {"Average": 1050, "Maximum": 3350, "SampleCount": 100},
+          "cctl-ev-orders-notifier": {"Average": 55, "Maximum": 200, "SampleCount": 100}}
+    fake = FakeAws(snap, code, dp, api_count=f["load"]["rps"] * 600)
+    live = snapshot_from_aws(fake.clients, "cctl-ev-orders", "us-east-1", fetch_code=fake.fetch_code)
+    return diagnose(live, metrics_from_cloudwatch(fake.clients, live), TARGETS)
+
+
+def test_live_reader_quiet_on_healthy_app():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    assert _live("o00").healthy
+
+
+def test_live_reader_sees_drift_made_in_aws():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    assert _live("o05").answer == ["aws_lambda_event_source_mapping.worker.enabled"]
+    assert _live("o07").answer == ["aws_lambda_function.notifier.env.TABLE_NAME"]

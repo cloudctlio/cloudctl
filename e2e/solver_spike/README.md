@@ -28,3 +28,11 @@ and `python e2e/solver_spike/run_benign.py`. No AWS calls.
   rewirings, e.g. other IAM statements. The fix list is the useful output.
 
 Results: `results.md`, `results.json`, `benign_results.json`.
+
+## Live mode (`live_solve.py`)
+Reads the app from AWS by name prefix (read-only calls), the deployed code from each
+function, and CloudWatch: Lambda Duration over the last hour, and the HTTP API's total
+request count over 10 minutes. How requests split across routes is not measured, so the
+solver may pick any split that matches the total; checks that share that unknown are also
+tested together. No change history (no recorder yet), so live runs are the solver alone.
+`tests/solver_fake_aws.py` replays the practice faults through a fake AWS to test the reader.
