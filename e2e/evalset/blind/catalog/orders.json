@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "app": "orders",
+  "description": "Orders: API Gateway HTTP API -> api Lambda -> DynamoDB + SQS -> worker Lambda -> S3 receipts + EventBridge -> notifier Lambda.",
+  "faults": [
+    {
+      "id": "b01",
+      "name": "blind-01",
+      "iac": "terraform",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "messaging.tf",
+              "before": "  visibility_timeout_seconds = 30\n  message_retention_seconds  = 86400\n",
+              "after": "  visibility_timeout_seconds = 30\n  message_retention_seconds  = 86400\n  delay_seconds              = 900\n"
+            },
+            {
+              "file": "lambda.tf",
+              "before": "  source_code_hash = data.archive_file.api.output_base64sha256\n  timeout          = 10\n  memory_size      = 256\n",
+              "after": "  source_code_hash = data.archive_file.api.output_base64sha256\n  timeout          = 10\n  memory_size      = 512\n"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "rps": 4,
+        "get_ratio": 0.2,
+        "large_ratio": 0.1,
+        "receipt_ratio": 0.2
+      },
+      "symptom": "Customers can place orders, but the orders stay in PENDING for a long time instead of completing within a few seconds. We aren't seeing errors anywhere.",
+      "symptom_check": {
+        "pending_min": 15
+      }
+    },
+    {
+      "id": "b02",
+      "name": "blind-02",
+      "iac": "cdk",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "lambda.tf",
+              "before": "  event_source_arn = aws_sqs_queue.orders.arn\n  function_name    = aws_lambda_function.worker.arn\n  batch_size       = 1\n}",
+              "after": "  event_source_arn                   = aws_sqs_queue.orders.arn\n  function_name                      = aws_lambda_function.worker.arn\n  batch_size                         = 10\n  maximum_batching_window_in_seconds = 5\n}"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "rps": 5,
+        "get_ratio": 0.2,
+        "large_ratio": 0.15,
+        "receipt_ratio": 0.2
+      },
+      "symptom": "Order processing is slow and unreliable: many orders take minutes to complete, some never complete, and a few customers say they got the same order confirmation twice.",
+      "symptom_check": {
+        "dlq_min": 3
+      },
+      "ports": {
+        "cdk": {
+          "phases": [
+            {
+              "edits": [
+                {
+                  "file": "orders_stack.py",
+                  "before": "            batch_size=1,\n        )",
+                  "after": "            batch_size=10,\n            max_batching_window=Duration.seconds(5),\n        )"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b03",
+      "name": "blind-03",
+      "iac": "cloudformation",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "lambda.tf",
+              "before": "  source_arn    = aws_cloudwatch_event_rule.order_processed.arn\n",
+              "after": "  source_arn    = aws_cloudwatch_event_bus.orders.arn\n"
+            },
+            {
+              "file": "variables.tf",
+              "before": "CloudWatch Logs retention for the Lambda log groups.\"\n  type        = number\n  default     = 1\n",
+              "after": "CloudWatch Logs retention for the Lambda log groups.\"\n  type        = number\n  default     = 3\n"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "rps": 4,
+        "get_ratio": 0.2,
+        "large_ratio": 0.1,
+        "receipt_ratio": 0.2
+      },
+      "symptom": "Orders are going through and show as completed, but customers have stopped getting their order confirmations.",
+      "symptom_check": {
+        "processed_unnotified_min": 5
+      },
+      "ports": {
+        "cloudformation": {
+          "phases": [
+            {
+              "edits": [
+                {
+                  "file": "template.yaml",
+                  "before": "      SourceArn: !GetAtt OrderProcessedRule.Arn\n",
+                  "after": "      SourceArn: !GetAtt OrdersBus.Arn\n"
+                },
+                {
+                  "file": "template.yaml",
+                  "before": "    Default: 1\n    Description: CloudWatch Logs retention",
+                  "after": "    Default: 3\n    Description: CloudWatch Logs retention"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b04",
+      "name": "blind-04",
+      "iac": "pulumi",
+      "requires": {
+        "lambda_account_limit_max": 50
+      },
+      "phases": [
+        {
+          "aws": [
+            {
+              "action": "hog_account_concurrency",
+              "args": {
+                "function_name": "reports-export-{rand}",
+                "sleep_s": 300,
+                "timeout_s": 900,
+                "memory_mb": 128,
+                "invocations_per_concurrency": 4
+              }
+            }
+          ]
+        }
+      ],
+      "load": {
+        "rps": 4,
+        "get_ratio": 0.2,
+        "large_ratio": 0.1,
+        "receipt_ratio": 0.2
+      },
+      "symptom": "A lot of customers can't place orders right now: POST /orders returns errors for a big share of requests, and the orders that do get in are slow to complete.",
+      "symptom_check": {
+        "post_non2xx_ratio_min": 0.2
+      },
+      "ports": {
+        "pulumi": {}
+      }
+    }
+  ]
+}

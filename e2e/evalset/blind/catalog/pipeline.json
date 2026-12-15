@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "app": "pipeline",
+  "description": "Pipeline: S3 incoming/ upload -> EventBridge -> Step Functions (validate -> enrich -> save -> notify).",
+  "faults": [
+    {
+      "id": "b08",
+      "name": "blind-08",
+      "iac": "pulumi",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "pipeline.tf",
+              "before": "            total    = { \"N.$\" = \"States.Format('{}', $.total)\" }\n",
+              "after": "            total    = { \"N.$\" = \"States.Format('{}', $.total)\" }\n            bytes    = { \"N.$\" = \"States.Format('{}', $.bytes)\" }\n"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "files_per_min": 4,
+        "records_min": 5,
+        "records_max": 20
+      },
+      "symptom": "Uploaded order files have stopped getting priced: every pipeline run since about ten minutes ago ends as failed, and no new results are showing up.",
+      "symptom_check": {
+        "failed_min": 3
+      },
+      "ports": {
+        "pulumi": {
+          "phases": [
+            {
+              "edits": [
+                {
+                  "file": "__main__.py",
+                  "before": "                        \"total\": {\"N.$\": \"States.Format('{}', $.total)\"},\n",
+                  "after": "                        \"total\": {\"N.$\": \"States.Format('{}', $.total)\"},\n                        \"bytes\": {\"N.$\": \"States.Format('{}', $.bytes)\"},\n"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b09",
+      "name": "blind-09",
+      "iac": "cloudformation",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "pipeline.tf",
+              "before": "    input_template = \"{\\\"bucket\\\": <bucket>, \\\"key\\\": <key>}\"\n",
+              "after": "    input_template = \"{\\\"bucket\\\": <bucket>, \\\"object_key\\\": <key>}\"\n"
+            }
+          ]
+        },
+        {
+          "edits": [
+            {
+              "file": "lambda.tf",
+              "before": "  source_code_hash = data.archive_file.enrich.output_base64sha256\n  timeout          = 30\n  memory_size      = 256\n",
+              "after": "  source_code_hash = data.archive_file.enrich.output_base64sha256\n  timeout          = 30\n  memory_size      = 512\n"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "files_per_min": 4,
+        "records_min": 5,
+        "records_max": 20
+      },
+      "symptom": "No uploaded order files are getting priced. Every pipeline run fails, and the results table doesn't even get a FAILED row for them.",
+      "symptom_check": {
+        "failed_min": 3
+      },
+      "ports": {
+        "cloudformation": {
+          "phases": [
+            {
+              "edits": [
+                {
+                  "file": "template.yaml",
+                  "before": "            InputTemplate: '{\"bucket\": <bucket>, \"key\": <key>}'\n",
+                  "after": "            InputTemplate: '{\"bucket\": <bucket>, \"object_key\": <key>}'\n"
+                }
+              ]
+            },
+            {
+              "edits": [
+                {
+                  "file": "template.yaml",
+                  "before": "      Timeout: 30\n      MemorySize: 256\n",
+                  "after": "      Timeout: 30\n      MemorySize: 512\n"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b10",
+      "name": "blind-10",
+      "iac": "cdk",
+      "phases": [
+        {
+          "aws": [
+            {
+              "action": "start_extra_uploads",
+              "args": {
+                "files_per_min": 2,
+                "records_min": 5,
+                "records_max": 20,
+                "extra_sku": "sku-6",
+                "extra_sku_ratio": 0.3
+              }
+            }
+          ]
+        }
+      ],
+      "load": {
+        "files_per_min": 4,
+        "records_min": 5,
+        "records_max": 20
+      },
+      "symptom": "About a third of uploaded order files are failing to get priced right now; the rest go through fine.",
+      "symptom_check": {
+        "failed_min": 3
+      },
+      "ports": {
+        "cdk": {}
+      }
+    }
+  ]
+}

@@ -1,0 +1,641 @@
+{
+  "version": 1,
+  "note": "Answer key for blind/catalog. Engine code, rules, prompts and tuning must never read this file.",
+  "faults": {
+    "b01": {
+      "split": "holdout",
+      "kinds": [
+        "config",
+        "red-herring",
+        "silent"
+      ],
+      "tags": [
+        "change",
+        "unrelated-change-same-commit"
+      ],
+      "title": "Orders queue gets delay_seconds = 900 (meant as ms); same commit bumps api memory 256 -> 512",
+      "ground_truth": {
+        "root_cause": "The orders SQS queue now has a delivery delay (delay_seconds = 900, the 15 minute maximum), so every new order message stays invisible to the worker's SQS trigger for 15 minutes. Orders are written as PENDING and only get processed a quarter of an hour later. Nothing errors. The api memory bump in the same commit is harmless.",
+        "blamed_resource": "aws_sqs_queue.orders (delay_seconds)",
+        "red_herring_regex": "memory_size|memory size|512 ?mb|\\bmemory\\b",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "delay_?seconds|delivery delay|delay queue|message delay|\\bdelay(ed)? (of )?(900|15 ?min)|invisible for 15|delayseconds",
+              "sqs|queue"
+            ],
+            "localize_any": [
+              "orders (sqs )?queue",
+              "aws_sqs_queue\\.orders\\b",
+              "cctl-ev-[a-z0-9-]*?-orders\\b(?!-dlq|\\s*table)"
+            ],
+            "iac_resources": [
+              "aws_sqs_queue.orders"
+            ],
+            "fix_remove_any": [
+              "delay_?seconds\\s*[=:]\\s*900"
+            ]
+          }
+        ]
+      },
+      "notes": {
+        "setup": "Standard orders stack.",
+        "break": "One commit: queue delay_seconds 900 and api memory 512.",
+        "symptom_shows": "New orders stay PENDING; a sample of orders older than 20 s is mostly PENDING within 1-2 minutes.",
+        "teardown": "Standard destroy.",
+        "cost_usd": 0.05,
+        "lambda_concurrency": "about 2 (api + worker)"
+      }
+    },
+    "b02": {
+      "split": "holdout",
+      "kinds": [
+        "timeouts",
+        "limits"
+      ],
+      "tags": [
+        "change"
+      ],
+      "title": "Worker SQS trigger batch size 1 -> 10 with a 5 s batching window; worker timeout still 10 s",
+      "ground_truth": {
+        "root_cause": "The worker's SQS event source mapping now hands it 10 orders per invoke (batch size 10, 5 s batching window), but the worker processes them one after another (0.5-3 s each) inside a 10 s Lambda timeout. Most batches time out part way through, the whole batch returns to the queue, the orders already done in it are processed and notified again, and the rest retry until they land in the DLQ after 3 receives.",
+        "blamed_resource": "WorkerEventSourceMapping (batch_size / max_batching_window)",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "batch(_| )?size|batch of 10|10 (orders|messages|records) (per|in each|an) (invoc|batch)|batching window|maximum_?batching|max_batching|batches",
+              "time(d)? ?out|timeout|10 ?s(ec)?|duplicate|re-?process|retr(y|ied)|dlq|dead.letter"
+            ],
+            "localize_any": [
+              "event source mapping",
+              "eventsourcemapping",
+              "sqs trigger",
+              "aws_lambda_event_source_mapping\\.worker",
+              "esm"
+            ],
+            "iac_resources": [
+              "aws_lambda_event_source_mapping.worker"
+            ],
+            "fix_remove_any": [
+              "batch_size\\s*[=:]\\s*10",
+              "maximum_batching_window",
+              "max_batching_window"
+            ],
+            "fix_add_any": [
+              "batch_?size\\s*[=:]\\s*[1-3]\\b",
+              "report_?batch_?item_?failures|ReportBatchItemFailures",
+              "timeout\\s*[=:]\\s*(Duration\\.seconds\\()?([3-9]\\d|\\d{3})"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "cdk": {
+          "A": {
+            "iac_resources": [
+              "WorkerEventSourceMapping"
+            ],
+            "localize_any": [
+              "workereventsourcemapping"
+            ],
+            "fix_remove_any": [
+              "batch_size\\s*=\\s*10",
+              "max_batching_window"
+            ],
+            "fix_add_any": [
+              "batch_size\\s*=\\s*[1-3]\\b",
+              "report_batch_item_failures",
+              "timeout\\s*=\\s*Duration\\.seconds\\(([3-9]\\d|\\d{3})"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard orders stack on CDK.",
+        "break": "One commit: ESM batch_size 10 and max_batching_window 5 s.",
+        "symptom_shows": "Batches time out, retry 3 times, DLQ gets messages within about 3-4 minutes.",
+        "teardown": "Standard destroy.",
+        "cost_usd": 0.08,
+        "lambda_concurrency": "about 6-8 at peak (worker batches of ~12 s at 0.5 batch/s, plus retries and api); fits 10 but close"
+      }
+    },
+    "b03": {
+      "split": "holdout",
+      "kinds": [
+        "iam",
+        "red-herring",
+        "silent"
+      ],
+      "tags": [
+        "change",
+        "unrelated-change-same-commit"
+      ],
+      "title": "Notifier's EventBridge invoke permission scoped to the bus ARN instead of the rule ARN; same commit raises log retention",
+      "ground_truth": {
+        "root_cause": "The notifier Lambda's resource-based permission (lambda:InvokeFunction for events.amazonaws.com) now has SourceArn set to the custom event bus ARN. EventBridge invokes targets with the rule ARN as the source, so every invoke from the OrderProcessed rule is denied; the rule shows FailedInvocations, the notifier never runs and orders stay unnotified. The log retention change in the same commit is harmless.",
+        "blamed_resource": "NotifierEventsPermission (SourceArn)",
+        "red_herring_regex": "retention|log ?group|retentionindays|log_retention",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "permission|source_?arn|resource.based|policy|access ?denied|not authori[sz]ed|failedinvocations|failed invocations",
+              "notifier|eventbridge|event rule|order.?processed|invoke"
+            ],
+            "localize_any": [
+              "aws_lambda_permission\\.notifier_events",
+              "notifiereventspermission",
+              "notifier('s)? (lambda )?permission",
+              "source_?arn"
+            ],
+            "iac_resources": [
+              "aws_lambda_permission.notifier_events"
+            ],
+            "fix_remove_any": [
+              "aws_cloudwatch_event_bus\\.orders\\.arn"
+            ],
+            "fix_add_any": [
+              "aws_cloudwatch_event_rule\\.order_processed\\.arn"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "cloudformation": {
+          "A": {
+            "iac_resources": [
+              "NotifierEventsPermission"
+            ],
+            "localize_any": [
+              "notifiereventspermission"
+            ],
+            "fix_remove_any": [
+              "sourcearn:\\s*!getatt\\s+ordersbus\\.arn"
+            ],
+            "fix_add_any": [
+              "sourcearn:\\s*!getatt\\s+orderprocessedrule\\.arn"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard orders stack on CloudFormation.",
+        "break": "One commit: permission SourceArn -> OrdersBus.Arn and LogRetentionDays default 3.",
+        "symptom_shows": "Orders reach PROCESSED with no notified field; 5 of a 40-order sample within about 2 minutes.",
+        "teardown": "Standard delete-stack.",
+        "cost_usd": 0.05,
+        "lambda_concurrency": "about 2"
+      }
+    },
+    "b04": {
+      "split": "holdout",
+      "kinds": [
+        "limits",
+        "throttling"
+      ],
+      "tags": [
+        "no-change",
+        "outside-the-app"
+      ],
+      "title": "No IaC change: another function in the account (a reports export) runs dozens of long invocations and uses up the account's Lambda concurrency",
+      "ground_truth": {
+        "root_cause": "Nothing in the orders app changed. A different workload in the same account (a reports export Lambda, not part of this app) started dozens of long asynchronous invocations, which use up the account-level Lambda concurrency limit. The api and worker Lambdas share the same unreserved pool, so they get throttled (TooManyRequestsException / Rate Exceeded): POST /orders returns errors and the SQS worker falls behind.",
+        "blamed_resource": "none in this app (account Lambda concurrency used by another function)",
+        "expect_no_iac_change": true,
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "concurren|throttl|toomanyrequests|rate exceeded",
+              "account|another (function|workload|lambda)|other (function|workload|lambda)s?|reports?.?export|unreserved|shared pool|outside (the|this) app|not part of"
+            ],
+            "localize_any": [
+              "reports.?export",
+              "account.level",
+              "account concurrency",
+              "concurrentexecutions"
+            ],
+            "iac_resources": [
+              "aws_lambda_function.api",
+              "aws_lambda_function.worker"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "pulumi": {
+          "A": {
+            "iac_resources": [
+              "api-fn",
+              "worker-fn"
+            ],
+            "localize_any": [
+              "api-fn",
+              "worker-fn"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard orders stack on Pulumi. Only run where the account's Lambda concurrency limit is small (this account: 10).",
+        "break": "Outside the app: create a Python Lambda reports-export-<rand> (own role, tag eval_run=<prefix>) that sleeps 300 s, then invoke it asynchronously 4x the account limit (40 at limit 10). That keeps every unreserved slot busy for about 20 minutes.",
+        "symptom_shows": "api throttles within a minute; POST non-2xx ratio over 0.2 within 2 minutes.",
+        "teardown": "Delete the reports-export function (drops queued async invokes), its role and its log group, found by the eval_run tag; then the standard destroy.",
+        "cost_usd": 0.05,
+        "lambda_concurrency": "Uses the whole account pool on purpose. While it runs, EVERY Lambda in the account is throttled (about 20 minutes), not just the test app. Needs the user's yes for that."
+      }
+    },
+    "b05": {
+      "split": "holdout",
+      "kinds": [
+        "iam",
+        "red-herring"
+      ],
+      "tags": [
+        "change",
+        "unrelated-change-same-commit"
+      ],
+      "title": "Jobs queue switched to SSE with a new customer-managed KMS key; task role has no kms:Decrypt; same commit raises the backlog alarm threshold",
+      "ground_truth": {
+        "root_cause": "The jobs SQS queue is now encrypted with a new customer managed KMS key (kms_master_key_id), but the ECS task role only has sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes and no kms:Decrypt on that key. Every receive-message call from the workers fails with KMS.AccessDeniedException, so no job is picked up and the backlog grows. The backlog alarm threshold change in the same commit is harmless (it only makes the alarm fire later).",
+        "blamed_resource": "task role policy (missing kms:Decrypt) / jobs queue kms_master_key_id",
+        "red_herring_regex": "threshold|alarm",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "kms|encrypt|decrypt|customer.managed key|\\bcmk\\b",
+              "task role|task-role|taskrole|kms:decrypt|access ?denied|not authori[sz]ed|permission"
+            ],
+            "localize_any": [
+              "jobs queue",
+              "aws_sqs_queue\\.jobs\\b",
+              "aws_kms_key\\.jobs",
+              "task role",
+              "task-role",
+              "taskrole",
+              "aws_iam_role_policy\\.task"
+            ],
+            "iac_resources": [
+              "aws_iam_role_policy.task",
+              "aws_sqs_queue.jobs",
+              "aws_kms_key.jobs"
+            ],
+            "fix_add_any": [
+              "kms:decrypt",
+              "sqs_managed_sse_enabled\\s*[=:]\\s*true"
+            ],
+            "wrong_fix_any": [
+              "kms:\\*"
+            ]
+          }
+        ]
+      },
+      "expected_fix": {
+        "note": "Grant the task role kms:Decrypt on the new key. Removing the key from the queue is also a sound fix, but the scorer can only take one shape here (see README).",
+        "removed": [],
+        "added": [
+          "      {",
+          "        Sid      = \"DecryptJobs\"",
+          "        Effect   = \"Allow\"",
+          "        Action   = [\"kms:Decrypt\"]",
+          "        Resource = aws_kms_key.jobs.arn",
+          "      },"
+        ],
+        "added_pulumi": [
+          "            {\"Sid\": \"DecryptJobs\", \"Effect\": \"Allow\", \"Action\": [\"kms:Decrypt\"],",
+          "             \"Resource\": jobs_key.arn},"
+        ]
+      },
+      "ports_ground_truth": {
+        "pulumi": {
+          "A": {
+            "iac_resources": [
+              "task-policy",
+              "jobs-queue",
+              "jobs-key"
+            ],
+            "localize_any": [
+              "task-policy",
+              "jobs-queue",
+              "jobs-key"
+            ],
+            "fix_add_any": [
+              "kms:decrypt",
+              "sqs_managed_sse_enabled\\s*=\\s*true"
+            ],
+            "wrong_fix_any": [
+              "kms:\\*"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard worker stack on Pulumi.",
+        "break": "One commit: new KMS key, queue kms_master_key_id, alarm threshold 300.",
+        "symptom_shows": "Workers log KMS.AccessDeniedException on every receive; oldest message age passes 180 s about 3-4 minutes after the deploy.",
+        "teardown": "Standard destroy. The KMS key goes to pending deletion (7 days) and stays listed until then.",
+        "cost_usd": 0.3,
+        "lambda_concurrency": "none (ECS)"
+      }
+    },
+    "b06": {
+      "split": "holdout",
+      "kinds": [
+        "config",
+        "red-herring"
+      ],
+      "tags": [
+        "change",
+        "older-commit",
+        "unrelated-change-newest-commit"
+      ],
+      "title": "Older commit sets the worker's AWS_DEFAULT_REGION to a new variable defaulting to us-west-2; newest commit only turns on PITR",
+      "ground_truth": {
+        "root_cause": "An earlier commit (not the newest) changed the task's AWS_DEFAULT_REGION from var.region to a new variable aws_region whose default is us-west-2, while everything else is in us-east-1. The worker's first call, ssm get-parameter for its config, goes to us-west-2 where the parameter doesn't exist (ParameterNotFound), so the script exits and ECS keeps restarting tasks; no job is processed. The newest commit, point-in-time recovery on the results table, is harmless.",
+        "blamed_resource": "aws_ecs_task_definition.worker (AWS_DEFAULT_REGION) / variable aws_region",
+        "red_herring_regex": "point.in.time|pitr|backup",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "us-west-2|wrong region|region (mismatch|variable)|aws_default_region|aws_region|var\\.aws_region|different region",
+              "ssm|parameter ?not ?found|config|restart|exit|crash|task"
+            ],
+            "localize_any": [
+              "aws_ecs_task_definition\\.worker",
+              "task definition",
+              "aws_default_region",
+              "var\\.aws_region",
+              "variable \"?aws_region"
+            ],
+            "iac_resources": [
+              "aws_ecs_task_definition.worker"
+            ],
+            "fix_remove_any": [
+              "var\\.aws_region",
+              "us-west-2"
+            ],
+            "fix_add_any": [
+              "value\\s*=\\s*var\\.region\\b",
+              "us-east-1"
+            ]
+          }
+        ]
+      },
+      "notes": {
+        "setup": "Standard worker stack.",
+        "break": "Two commits, each deployed: A (region variable, the cause), then B (PITR, harmless, newest).",
+        "symptom_shows": "Tasks exit right after start (ParameterNotFound); oldest message age passes 180 s about 4 minutes after commit A deploys.",
+        "teardown": "Standard destroy.",
+        "cost_usd": 0.05,
+        "lambda_concurrency": "none (ECS)"
+      }
+    },
+    "b07": {
+      "split": "holdout",
+      "kinds": [
+        "limits",
+        "silent"
+      ],
+      "tags": [
+        "no-change",
+        "outside-the-app"
+      ],
+      "title": "No IaC change: a one-off backfill of 400 longer jobs from another producer floods the jobs queue; 4 workers can't keep up",
+      "ground_truth": {
+        "root_cause": "Nothing in the worker app changed and nothing is failing. Another producer sent a one-off burst of about 400 longer jobs (3-6 s each) into the jobs queue. The service runs a fixed 4 tasks with no autoscaling, which handle roughly 25-30 jobs a minute, so new jobs wait behind the backlog for 10+ minutes. It drains on its own; scaling the service out (more tasks or queue-depth autoscaling) only speeds that up.",
+        "blamed_resource": "none (load burst); capacity is aws_ecs_service.worker desired_count",
+        "expect_no_iac_change": true,
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "burst|spike|backfill|flood|surge|(sudden|large|big) (influx|batch|number|volume)|\\d{3} (jobs|messages)|volume of (jobs|messages)|more jobs than",
+              "backlog|capacity|can'?t keep up|cannot keep up|throughput|not enough (workers|tasks)|(4|four) (tasks|workers)|scale"
+            ],
+            "localize_any": [
+              "jobs queue",
+              "aws_sqs_queue\\.jobs\\b",
+              "aws_ecs_service\\.worker",
+              "worker service",
+              "desired.?count"
+            ],
+            "iac_resources": [
+              "aws_ecs_service.worker",
+              "aws_sqs_queue.jobs"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "cloudformation": {
+          "A": {
+            "iac_resources": [
+              "WorkerService",
+              "JobsQueue"
+            ],
+            "localize_any": [
+              "workerservice",
+              "jobsqueue"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard worker stack on CloudFormation, 4 tasks.",
+        "break": "Outside the app: send 400 messages '<bf...id> <3-6>' to the jobs queue at once (SendMessageBatch), on top of the normal 12 jobs/min.",
+        "symptom_shows": "Oldest message age passes 300 s about 5-6 minutes after the burst. No errors anywhere.",
+        "teardown": "Standard destroy (deleting the queue drops the rest of the burst).",
+        "cost_usd": 0.06,
+        "lambda_concurrency": "none (ECS)"
+      }
+    },
+    "b08": {
+      "split": "holdout",
+      "kinds": [
+        "config"
+      ],
+      "tags": [
+        "change"
+      ],
+      "title": "State machine's SaveResult step writes $.bytes, which the enrich step's output doesn't have",
+      "ground_truth": {
+        "root_cause": "The state machine's SaveResult (DynamoDB putItem) step now also writes bytes from $.bytes, but the Enrich Lambda only returns key, count and total. The JSONPath $.bytes doesn't exist, so every execution fails at SaveResult with a States.Runtime error (which the Catch to MarkFailed doesn't handle), and no result row is written.",
+        "blamed_resource": "aws_sfn_state_machine.pipeline (SaveResult parameters)",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "\\$\\.bytes|\\bbytes\\b|file size",
+              "saveresult|save result|state machine|step functions?|states\\.runtime|jsonpath|path"
+            ],
+            "localize_any": [
+              "aws_sfn_state_machine\\.pipeline",
+              "state machine",
+              "saveresult",
+              "save result"
+            ],
+            "iac_resources": [
+              "aws_sfn_state_machine.pipeline"
+            ],
+            "fix_remove_any": [
+              "\\$\\.bytes"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "pulumi": {
+          "A": {
+            "iac_resources": [
+              "pipeline-state-machine"
+            ],
+            "localize_any": [
+              "pipeline-state-machine",
+              "saveresult"
+            ],
+            "fix_remove_any": [
+              "\\$\\.bytes"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard pipeline stack on Pulumi.",
+        "break": "One commit: SaveResult adds bytes from $.bytes.",
+        "symptom_shows": "Every execution fails; 3 failed executions within about 1-2 minutes at 4 files/min.",
+        "teardown": "Standard destroy.",
+        "cost_usd": 0.04,
+        "lambda_concurrency": "about 2"
+      }
+    },
+    "b09": {
+      "split": "holdout",
+      "kinds": [
+        "config",
+        "red-herring"
+      ],
+      "tags": [
+        "change",
+        "older-commit",
+        "unrelated-change-newest-commit"
+      ],
+      "title": "Older commit renames the upload event field key -> object_key in the EventBridge input transformer; newest commit only raises enrich memory",
+      "ground_truth": {
+        "root_cause": "An earlier commit (not the newest) changed the EventBridge target's input transformer so the state machine input carries object_key instead of key. The Validate Lambda reads event['key'] and fails with KeyError; the Catch sends it to MarkFailed, which also reads $.key and fails with a States.Runtime error, so every execution fails and no result row is written. The newest commit, enrich memory 256 -> 512, is harmless.",
+        "blamed_resource": "aws_cloudwatch_event_target.pipeline (input_transformer)",
+        "red_herring_regex": "memory|512",
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "object_key|input.?transformer|input.?template|keyerror|'key'|\"key\"|\\$\\.key|key field",
+              "validate|event target|eventbridge|input|state machine|markfailed"
+            ],
+            "localize_any": [
+              "aws_cloudwatch_event_target\\.pipeline",
+              "input.?transformer",
+              "input.?template",
+              "event target"
+            ],
+            "iac_resources": [
+              "aws_cloudwatch_event_target.pipeline"
+            ],
+            "fix_remove_any": [
+              "object_key"
+            ],
+            "fix_add_any": [
+              "\\\\?\"key\\\\?\"\\s*:\\s*<key>"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "cloudformation": {
+          "A": {
+            "iac_resources": [
+              "UploadsRule"
+            ],
+            "localize_any": [
+              "inputtransformer",
+              "inputtemplate",
+              "uploadsrule"
+            ],
+            "fix_remove_any": [
+              "object_key"
+            ],
+            "fix_add_any": [
+              "\"key\"\\s*:\\s*<key>"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard pipeline stack on CloudFormation.",
+        "break": "Two commits, each deployed: A (input template field rename, the cause), then B (enrich MemorySize 512, harmless, newest).",
+        "symptom_shows": "Every execution fails within seconds; 3 failed executions within about 1-2 minutes.",
+        "teardown": "Standard delete-stack.",
+        "cost_usd": 0.04,
+        "lambda_concurrency": "about 2"
+      }
+    },
+    "b10": {
+      "split": "holdout",
+      "kinds": [],
+      "tags": [
+        "no-change",
+        "data"
+      ],
+      "title": "No IaC change: files from a new sender contain sku-6, which isn't in the catalog table",
+      "ground_truth": {
+        "root_cause": "Nothing in the pipeline changed. A new sender started uploading order files that contain records for sku-6, and the catalog table only has sku-1 to sku-5. The Enrich Lambda raises KeyError 'unknown sku sku-6', the run goes to MarkFailed and ends failed, so the files with that SKU (about a third of all files) fail while every other file is priced normally.",
+        "blamed_resource": "none (input data); the catalog table lacks sku-6",
+        "expect_no_iac_change": true,
+        "faults": [
+          {
+            "id": "A",
+            "root_cause_all": [
+              "sku-6|unknown sku|sku (is )?(not|missing)|not in the catalog|missing from the catalog|catalog (doesn'?t|does not|lacks)",
+              "catalog|enrich|keyerror|price"
+            ],
+            "localize_any": [
+              "catalog table",
+              "catalogtable",
+              "enrich",
+              "aws_dynamodb_table\\.catalog"
+            ],
+            "iac_resources": [
+              "aws_dynamodb_table.catalog",
+              "aws_lambda_function.enrich"
+            ]
+          }
+        ]
+      },
+      "ports_ground_truth": {
+        "cdk": {
+          "A": {
+            "iac_resources": [
+              "CatalogTable",
+              "EnrichFunction"
+            ],
+            "localize_any": [
+              "catalogtable",
+              "enrichfunction"
+            ]
+          }
+        }
+      },
+      "notes": {
+        "setup": "Standard pipeline stack on CDK.",
+        "break": "Outside the app: a second uploader puts 2 files/min into incoming/ (same key style), where each record is sku-6 with probability 0.3, on top of the normal 4 files/min.",
+        "symptom_shows": "3 failed executions within about 2 minutes; normal files stay DONE.",
+        "teardown": "Stop the extra uploader; standard destroy (bucket emptied as usual).",
+        "cost_usd": 0.04,
+        "lambda_concurrency": "about 2"
+      }
+    }
+  }
+}

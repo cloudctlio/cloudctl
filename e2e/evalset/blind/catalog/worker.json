@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "app": "worker",
+  "description": "Worker: SQS jobs -> ECS Fargate tasks (bash + AWS CLI) -> DynamoDB results, config in SSM.",
+  "faults": [
+    {
+      "id": "b05",
+      "name": "blind-05",
+      "iac": "pulumi",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "data.tf",
+              "before": "resource \"aws_sqs_queue\" \"jobs\" {\n",
+              "after": "resource \"aws_kms_key\" \"jobs\" {\n  description             = \"${var.prefix} jobs queue encryption\"\n  deletion_window_in_days = 7\n}\n\nresource \"aws_sqs_queue\" \"jobs\" {\n"
+            },
+            {
+              "file": "data.tf",
+              "before": "  message_retention_seconds  = 86400\n  receive_wait_time_seconds  = 10\n\n  redrive_policy = jsonencode({\n    deadLetterTargetArn = aws_sqs_queue.jobs_dlq.arn",
+              "after": "  message_retention_seconds  = 86400\n  receive_wait_time_seconds  = 10\n  kms_master_key_id          = aws_kms_key.jobs.arn\n\n  redrive_policy = jsonencode({\n    deadLetterTargetArn = aws_sqs_queue.jobs_dlq.arn"
+            },
+            {
+              "file": "data.tf",
+              "before": "  threshold           = 180\n",
+              "after": "  threshold           = 300\n"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "jobs_per_min": 12,
+        "size_min": 1,
+        "size_max": 4
+      },
+      "symptom": "Jobs have stopped completing. Work keeps piling up and nothing has been processed for several minutes.",
+      "symptom_check": {
+        "queue_age_s_min": 180
+      },
+      "ports": {
+        "pulumi": {
+          "phases": [
+            {
+              "edits": [
+                {
+                  "file": "__main__.py",
+                  "before": "jobs_queue = aws.sqs.Queue(\"jobs-queue\",\n    name=f\"{prefix}-jobs\",\n",
+                  "after": "jobs_key = aws.kms.Key(\"jobs-key\",\n    description=f\"{prefix} jobs queue encryption\",\n    deletion_window_in_days=7,\n)\njobs_queue = aws.sqs.Queue(\"jobs-queue\",\n    name=f\"{prefix}-jobs\",\n    kms_master_key_id=jobs_key.arn,\n"
+                },
+                {
+                  "file": "__main__.py",
+                  "before": "    threshold=180,\n",
+                  "after": "    threshold=300,\n"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "b06",
+      "name": "blind-06",
+      "iac": "terraform",
+      "phases": [
+        {
+          "edits": [
+            {
+              "file": "variables.tf",
+              "before": "  default     = \"public.ecr.aws/aws-cli/aws-cli:2.22.35\"\n}\n",
+              "after": "  default     = \"public.ecr.aws/aws-cli/aws-cli:2.22.35\"\n}\n\nvariable \"aws_region\" {\n  description = \"Region the worker's AWS CLI calls go to.\"\n  type        = string\n  default     = \"us-west-2\"\n}\n"
+            },
+            {
+              "file": "ecs.tf",
+              "before": "{ name = \"AWS_DEFAULT_REGION\", value = var.region },",
+              "after": "{ name = \"AWS_DEFAULT_REGION\", value = var.aws_region },"
+            }
+          ]
+        },
+        {
+          "edits": [
+            {
+              "file": "data.tf",
+              "before": "    name = \"job_id\"\n    type = \"S\"\n  }\n}\n",
+              "after": "    name = \"job_id\"\n    type = \"S\"\n  }\n\n  point_in_time_recovery {\n    enabled = true\n  }\n}\n"
+            }
+          ]
+        }
+      ],
+      "load": {
+        "jobs_per_min": 12,
+        "size_min": 1,
+        "size_max": 4
+      },
+      "symptom": "The job workers keep restarting and no jobs are being completed; the jobs queue is backing up.",
+      "symptom_check": {
+        "queue_age_s_min": 180
+      }
+    },
+    {
+      "id": "b07",
+      "name": "blind-07",
+      "iac": "cloudformation",
+      "phases": [
+        {
+          "aws": [
+            {
+              "action": "send_job_burst",
+              "args": {
+                "count": 400,
+                "size_min": 3,
+                "size_max": 6,
+                "id_prefix": "bf"
+              }
+            }
+          ]
+        }
+      ],
+      "load": {
+        "jobs_per_min": 12,
+        "size_min": 1,
+        "size_max": 4
+      },
+      "symptom": "Jobs that normally finish within a minute are now taking 10 minutes or more to complete. We don't see any errors.",
+      "symptom_check": {
+        "queue_age_s_min": 300
+      },
+      "ports": {
+        "cloudformation": {}
+      }
+    }
+  ]
+}
