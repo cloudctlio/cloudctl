@@ -306,6 +306,20 @@ def pulumi_mock(root: Path, config: dict | None = None, python: str | None = Non
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+def pulumi_backend_url(state: Path, windows: bool | None = None) -> str:
+    """The file:// backend URL for a local Pulumi state folder.
+
+    Pulumi's local backend strips "file://" and runs filepath.Abs on what is left, then adds
+    its own slash before a Windows drive letter. So the standard file:///C:/x form (what
+    Path.as_uri() gives) turns into C:/C:/x on Windows. There it has to be file://C:/x.
+    """
+    windows = (os.name == "nt") if windows is None else windows
+    if windows:
+        path = str(Path(state).resolve()) if os.name == "nt" else str(state)
+        return "file://" + path.replace("\\", "/")
+    return Path(state).resolve().as_uri()
+
+
 class Pulumi:
     tool = "pulumi"
     STACK = "eval"
@@ -323,7 +337,7 @@ class Pulumi:
     def env(self) -> dict:
         state = self.root / ".pulumi-state"
         state.mkdir(exist_ok=True)
-        return {**os.environ, "PULUMI_BACKEND_URL": state.resolve().as_uri(), "PULUMI_CONFIG_PASSPHRASE": "",
+        return {**os.environ, "PULUMI_BACKEND_URL": pulumi_backend_url(state), "PULUMI_CONFIG_PASSPHRASE": "",
                 "PULUMI_SKIP_UPDATE_CHECK": "1", "PULUMI_PYTHON_CMD": os.environ.get("PULUMI_PYTHON_CMD", sys.executable),
                 "AWS_REGION": self.region}
 

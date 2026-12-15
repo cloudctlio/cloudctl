@@ -208,3 +208,23 @@ def test_select_by_tool(monkeypatch):
     a.iac = "pulumi"
     fs = evalset.select(a)
     assert fs and {f.iac for f in fs} == {"pulumi"} and len(fs) < len(FAULTS)
+
+
+def test_pulumi_backend_url_windows_has_no_doubled_drive():
+    # Pulumi strips "file://" and runs filepath.Abs on the rest, so on Windows the URL must be
+    # file://C:/... (not file:///C:/..., which Pulumi turns into C:/C:/...).
+    url = backends.pulumi_backend_url(Path(r"C:\Users\haris\cloudctl-e2e\runs\o03\iac\.pulumi-state"), windows=True)
+    assert url == "file://C:/Users/haris/cloudctl-e2e/runs/o03/iac/.pulumi-state"
+    assert "C:/C:" not in url and not url.startswith("file:///")
+
+
+def test_pulumi_backend_url_posix_is_standard_file_uri(tmp_path):
+    state = tmp_path / ".pulumi-state"
+    state.mkdir()
+    url = backends.pulumi_backend_url(state, windows=False)
+    assert url == state.resolve().as_uri() and url.startswith("file:///")
+
+
+def test_pulumi_env_uses_backend_url(tmp_path):
+    p = backends.Pulumi(tmp_path, "orders", "cctl-ev-x", "us-east-1")
+    assert p.env()["PULUMI_BACKEND_URL"] == backends.pulumi_backend_url(tmp_path / ".pulumi-state")
