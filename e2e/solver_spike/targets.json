@@ -1,0 +1,4 @@
+{
+  "_note": "What the team declares. One app-level target, same for every fault: an order should finish (processed and notified) within 60 seconds.",
+  "async_completion_s": 60
+}

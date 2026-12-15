@@ -1,0 +1,63 @@
+{
+ "_note": "For scoring only; never read by the solver. The settings a right answer must name, from each fault's ground truth (o00-o10) or the brief (b01). Any one listed set counts.",
+ "o00": [],
+ "o01": [
+  [
+   "aws_iam_role_policy.worker.statement[WriteReceipts]"
+  ]
+ ],
+ "o02": [
+  [
+   "aws_lambda_function.worker.reserved_concurrency"
+  ]
+ ],
+ "o03": [
+  [
+   "aws_lambda_function.api.env.QUEUE_URL"
+  ]
+ ],
+ "o04": [
+  [
+   "aws_cloudwatch_event_rule.order_processed.event_pattern",
+   "aws_lambda_function.worker.timeout"
+  ]
+ ],
+ "o05": [
+  [
+   "aws_lambda_event_source_mapping.worker.enabled"
+  ]
+ ],
+ "o06": [
+  [
+   "aws_dynamodb_table.orders.on_demand"
+  ],
+  [
+   "aws_dynamodb_table.orders.write_capacity"
+  ]
+ ],
+ "o07": [
+  [
+   "aws_lambda_function.notifier.env.TABLE_NAME"
+  ]
+ ],
+ "o08": [
+  [
+   "aws_apigatewayv2_route.get_order.route_key"
+  ]
+ ],
+ "o09": [
+  [
+   "aws_apigatewayv2_stage.default.throttle_rate"
+  ]
+ ],
+ "o10": [
+  [
+   "aws_lambda_function.worker.env.BUS_NAME"
+  ]
+ ],
+ "b01": [
+  [
+   "aws_sqs_queue.orders.delay_seconds"
+  ]
+ ]
+}

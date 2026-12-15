@@ -38,6 +38,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Offline spike: root cause by constraint solving (cloudctl/solver). Not used by the CLI yet.
+solver = ["z3-solver>=4.12", "python-hcl2>=4.3"]
 azure = [
     # Core
     "azure-identity>=1.16",

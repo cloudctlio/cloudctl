@@ -1,0 +1,1378 @@
+{
+ "wall_seconds": 3.42,
+ "results": [
+  {
+   "id": "o00",
+   "solver_only": {
+    "healthy": true,
+    "failing": [],
+    "causes": {},
+    "fixes": [],
+    "fix_detail": [],
+    "answer": null,
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.112,
+     "solve": 0.035
+    },
+    "score": "right (quiet)"
+   },
+   "with_history": {
+    "healthy": true,
+    "failing": [],
+    "causes": {},
+    "fixes": [],
+    "fix_detail": [],
+    "answer": null,
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.058,
+     "solve": 0.017
+    },
+    "score": "right (quiet)"
+   }
+  },
+  {
+   "id": "o01",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*",
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders",
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders",
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/invoices/*",
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_iam_role_policy.worker.statement[Orders]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Logs]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Consume]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[WriteReceipts]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Publish]"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/invoices/*"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus"
+     ]
+    ],
+    "answer": [
+     "aws_iam_role_policy.worker.statement[Orders]"
+    ],
+    "ambiguous": true,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.031,
+     "solve": 0.019,
+     "fixes": 0.112,
+     "total": 0.161
+    },
+    "score": "tied (right one among 5)"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*",
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders",
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders",
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/invoices/*",
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_iam_role_policy.worker.statement[WriteReceipts]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Logs]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Consume]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Orders]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Publish]"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/invoices/*  [changed]"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders"
+     ],
+     [
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus"
+     ]
+    ],
+    "answer": [
+     "aws_iam_role_policy.worker.statement[WriteReceipts]"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_iam_role_policy.worker.statement[WriteReceipts]"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.058,
+     "solve": 0.018,
+     "fixes": 0.101,
+     "total": 0.224
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o02",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "capacity cctl-ev-orders-worker concurrency"
+    ],
+    "causes": {
+     "capacity cctl-ev-orders-worker concurrency": [
+      "metric:mean_duration_s[cctl-ev-orders-worker] = 0.95..1.15",
+      "metric:request_rate[POST /orders] = 5.76..7.04",
+      "aws_lambda_function.worker.reserved_concurrency = 1"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.worker.reserved_concurrency"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.worker.reserved_concurrency = 1"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.worker.reserved_concurrency"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.03,
+     "solve": 0.027,
+     "fixes": 0.024,
+     "total": 0.081
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "capacity cctl-ev-orders-worker concurrency"
+    ],
+    "causes": {
+     "capacity cctl-ev-orders-worker concurrency": [
+      "metric:request_rate[POST /orders] = 5.76..7.04",
+      "aws_lambda_function.worker.reserved_concurrency = 1",
+      "metric:mean_duration_s[cctl-ev-orders-worker] = 0.95..1.15"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.worker.reserved_concurrency"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.worker.reserved_concurrency = 1  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.worker.reserved_concurrency"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_lambda_function.worker.reserved_concurrency"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.048,
+     "solve": 0.012,
+     "fixes": 0.02,
+     "total": 0.105
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o03",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_lambda_function.api.env.QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/cctl-ev-orders-orders-v2'"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.api.env.QUEUE_URL"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.api.env.QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/cctl-ev-orders-orders-v2'"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.api.env.QUEUE_URL"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.023,
+     "solve": 0.012,
+     "fixes": 0.015,
+     "total": 0.051
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_lambda_function.api.env.QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/cctl-ev-orders-orders-v2'"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.api.env.QUEUE_URL"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.api.env.QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/cctl-ev-orders-orders-v2'  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.api.env.QUEUE_URL"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_lambda_function.api.env.QUEUE_URL"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.039,
+     "solve": 0.011,
+     "fixes": 0.017,
+     "total": 0.093
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o04",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_cloudwatch_event_rule.order_processed.event_pattern = {'source': ['cctl.orders'], 'detail-type': ['OrderCompleted']}"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_pattern",
+      "aws_lambda_function.worker.timeout"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_pattern = {'source': ['cctl.orders'], 'detail-type': ['OrderCompleted']}",
+      "aws_lambda_function.worker.timeout = 2"
+     ]
+    ],
+    "answer": [
+     "aws_cloudwatch_event_rule.order_processed.event_pattern",
+     "aws_lambda_function.worker.timeout"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.022,
+     "solve": 0.012,
+     "fixes": 0.018,
+     "total": 0.051
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_cloudwatch_event_rule.order_processed.event_pattern = {'source': ['cctl.orders'], 'detail-type': ['OrderCompleted']}"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_pattern",
+      "aws_lambda_function.worker.timeout"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_pattern = {'source': ['cctl.orders'], 'detail-type': ['OrderCompleted']}  [changed]",
+      "aws_lambda_function.worker.timeout = 2  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_cloudwatch_event_rule.order_processed.event_pattern",
+     "aws_lambda_function.worker.timeout"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_cloudwatch_event_rule.order_processed.event_pattern",
+     "aws_lambda_function.worker.timeout"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.054,
+     "solve": 0.014,
+     "fixes": 0.024,
+     "total": 0.118
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o05",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_lambda_event_source_mapping.worker.enabled = False"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_event_source_mapping.worker.enabled"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_event_source_mapping.worker.enabled = False"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_event_source_mapping.worker.enabled"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.021,
+     "solve": 0.011,
+     "fixes": 0.013,
+     "total": 0.045
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_lambda_event_source_mapping.worker.enabled = False"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_event_source_mapping.worker.enabled"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_event_source_mapping.worker.enabled = False  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_event_source_mapping.worker.enabled"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_lambda_event_source_mapping.worker.enabled"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.044,
+     "solve": 0.011,
+     "fixes": 0.017,
+     "total": 0.103
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o06",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "capacity aws_dynamodb_table.orders writes",
+     "capacity aws_dynamodb_table.orders reads"
+    ],
+    "causes": {
+     "capacity aws_dynamodb_table.orders writes": [
+      "metric:request_rate[POST /orders] = 5.76..7.04",
+      "aws_dynamodb_table.orders.write_capacity = 1",
+      "aws_dynamodb_table.orders.on_demand = False",
+      "aws_lambda_function.api.env.TABLE_NAME = 'cctl-ev-orders-orders'"
+     ],
+     "capacity aws_dynamodb_table.orders reads": [
+      "metric:request_rate[GET /orders/{id}] = 1.44..1.76",
+      "aws_dynamodb_table.orders.on_demand = False",
+      "aws_lambda_function.api.env.TABLE_NAME = 'cctl-ev-orders-orders'",
+      "aws_dynamodb_table.orders.read_capacity = 1"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_dynamodb_table.orders.on_demand"
+     ],
+     [
+      "aws_dynamodb_table.orders.read_capacity",
+      "aws_dynamodb_table.orders.write_capacity"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_dynamodb_table.orders.on_demand = False"
+     ],
+     [
+      "aws_dynamodb_table.orders.read_capacity = 1",
+      "aws_dynamodb_table.orders.write_capacity = 1"
+     ]
+    ],
+    "answer": [
+     "aws_dynamodb_table.orders.on_demand"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.025,
+     "solve": 0.022,
+     "fixes": 0.046,
+     "total": 0.093
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "capacity aws_dynamodb_table.orders writes",
+     "capacity aws_dynamodb_table.orders reads"
+    ],
+    "causes": {
+     "capacity aws_dynamodb_table.orders writes": [
+      "aws_dynamodb_table.orders.on_demand = False",
+      "aws_dynamodb_table.orders.write_capacity = 1",
+      "metric:request_rate[POST /orders] = 5.76..7.04",
+      "aws_lambda_function.api.env.TABLE_NAME = 'cctl-ev-orders-orders'"
+     ],
+     "capacity aws_dynamodb_table.orders reads": [
+      "aws_dynamodb_table.orders.on_demand = False",
+      "aws_dynamodb_table.orders.read_capacity = 1",
+      "metric:request_rate[GET /orders/{id}] = 1.44..1.76",
+      "aws_lambda_function.api.env.TABLE_NAME = 'cctl-ev-orders-orders'"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_dynamodb_table.orders.on_demand"
+     ],
+     [
+      "aws_dynamodb_table.orders.read_capacity",
+      "aws_dynamodb_table.orders.write_capacity"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_dynamodb_table.orders.on_demand = False  [changed]"
+     ],
+     [
+      "aws_dynamodb_table.orders.read_capacity = 1  [changed]",
+      "aws_dynamodb_table.orders.write_capacity = 1  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_dynamodb_table.orders.on_demand"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_dynamodb_table.orders.on_demand",
+     "aws_dynamodb_table.orders.read_capacity",
+     "aws_dynamodb_table.orders.write_capacity"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.06,
+     "solve": 0.025,
+     "fixes": 0.051,
+     "total": 0.18
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o07",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_lambda_function.notifier.env.TABLE_NAME = 'cctl-ev-orders-orders-archive'"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.notifier.env.TABLE_NAME"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.notifier.env.TABLE_NAME = 'cctl-ev-orders-orders-archive'"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.notifier.env.TABLE_NAME"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.032,
+     "solve": 0.018,
+     "fixes": 0.022,
+     "total": 0.072
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_lambda_function.notifier.env.TABLE_NAME = 'cctl-ev-orders-orders-archive'"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.notifier.env.TABLE_NAME"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.notifier.env.TABLE_NAME = 'cctl-ev-orders-orders-archive'  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.notifier.env.TABLE_NAME"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_lambda_function.notifier.env.TABLE_NAME"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.061,
+     "solve": 0.018,
+     "fixes": 0.024,
+     "total": 0.145
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o08",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request GET /orders/{id}"
+    ],
+    "causes": {
+     "request GET /orders/{id}": [
+      "aws_apigatewayv2_route.get_order.route_key = GET /order/{id}",
+      "aws_apigatewayv2_route.create_order.route_key = POST /orders"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_apigatewayv2_route.create_order.route_key"
+     ],
+     [
+      "aws_apigatewayv2_route.get_order.route_key"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_apigatewayv2_route.create_order.route_key = POST /orders"
+     ],
+     [
+      "aws_apigatewayv2_route.get_order.route_key = GET /order/{id}"
+     ]
+    ],
+    "answer": [
+     "aws_apigatewayv2_route.create_order.route_key"
+    ],
+    "ambiguous": true,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.019,
+     "solve": 0.011,
+     "fixes": 0.023,
+     "total": 0.053
+    },
+    "score": "tied (right one among 2)"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request GET /orders/{id}"
+    ],
+    "causes": {
+     "request GET /orders/{id}": [
+      "aws_apigatewayv2_route.create_order.route_key = POST /orders",
+      "aws_apigatewayv2_route.get_order.route_key = GET /order/{id}"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_apigatewayv2_route.get_order.route_key"
+     ],
+     [
+      "aws_apigatewayv2_route.create_order.route_key"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_apigatewayv2_route.get_order.route_key = GET /order/{id}  [changed]"
+     ],
+     [
+      "aws_apigatewayv2_route.create_order.route_key = POST /orders"
+     ]
+    ],
+    "answer": [
+     "aws_apigatewayv2_route.get_order.route_key"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_apigatewayv2_route.get_order.route_key"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.036,
+     "solve": 0.01,
+     "fixes": 0.027,
+     "total": 0.097
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o09",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "capacity aws_apigatewayv2_stage.default requests"
+    ],
+    "causes": {
+     "capacity aws_apigatewayv2_stage.default requests": [
+      "metric:request_rate[POST /orders] = 3.78..4.62",
+      "metric:request_rate[GET /orders/{id}] = 1.62..1.98",
+      "aws_apigatewayv2_stage.default.throttle_rate = 1.0"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_apigatewayv2_stage.default.throttle_rate"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_apigatewayv2_stage.default.throttle_rate = 1.0"
+     ]
+    ],
+    "answer": [
+     "aws_apigatewayv2_stage.default.throttle_rate"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.019,
+     "solve": 0.017,
+     "fixes": 0.015,
+     "total": 0.051
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "capacity aws_apigatewayv2_stage.default requests"
+    ],
+    "causes": {
+     "capacity aws_apigatewayv2_stage.default requests": [
+      "aws_apigatewayv2_stage.default.throttle_rate = 1.0",
+      "metric:request_rate[POST /orders] = 3.78..4.62",
+      "metric:request_rate[GET /orders/{id}] = 1.62..1.98"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_apigatewayv2_stage.default.throttle_rate"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_apigatewayv2_stage.default.throttle_rate = 1.0  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_apigatewayv2_stage.default.throttle_rate"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_apigatewayv2_stage.default.throttle_rate"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.036,
+     "solve": 0.013,
+     "fixes": 0.017,
+     "total": 0.09
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "o10",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/receipts/*",
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*",
+      "aws_lambda_function.worker.env.BUS_NAME = 'default'",
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders",
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.worker.env.BUS_NAME"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Publish]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[WriteReceipts]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Logs]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Orders]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Consume]"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.worker.env.BUS_NAME = 'default'"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/receipts/*"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.worker.env.BUS_NAME"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.019,
+     "solve": 0.012,
+     "fixes": 0.083,
+     "total": 0.114
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders",
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus",
+      "aws_lambda_function.worker.env.BUS_NAME = 'default'",
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*",
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/receipts/*",
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_lambda_function.worker.env.BUS_NAME"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Consume]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Publish]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Logs]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[Orders]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus",
+      "aws_iam_role_policy.worker.statement[WriteReceipts]"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_lambda_function.worker.env.BUS_NAME = 'default'  [changed]"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Consume] = Allow ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Publish] = Allow ['events:PutEvents'] on arn:aws:events:us-east-1:123456789012:event-bus/cctl-ev-orders-bus"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-worker:*"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[Orders] = Allow ['dynamodb:UpdateItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders"
+     ],
+     [
+      "aws_cloudwatch_event_rule.order_processed.event_bus = cctl-ev-orders-bus",
+      "aws_iam_role_policy.worker.statement[WriteReceipts] = Allow ['s3:PutObject'] on arn:aws:s3:::cctl-ev-orders-receipts-123456789012/receipts/*"
+     ]
+    ],
+    "answer": [
+     "aws_lambda_function.worker.env.BUS_NAME"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_lambda_function.worker.env.BUS_NAME"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.036,
+     "solve": 0.012,
+     "fixes": 0.09,
+     "total": 0.163
+    },
+    "score": "right"
+   }
+  },
+  {
+   "id": "b01",
+   "solver_only": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "metric:max_duration_s[cctl-ev-orders-worker] = 3.2..3.5",
+      "aws_iam_role_policy.api.statement[Orders] = Allow ['dynamodb:PutItem', 'dynamodb:GetItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders",
+      "declared:async_completion_s = 60",
+      "aws_iam_role_policy.api.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-api:*",
+      "aws_iam_role_policy.api.statement[Enqueue] = Allow ['sqs:SendMessage'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders",
+      "aws_sqs_queue.orders.delay_seconds = 900"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_sqs_queue.orders.delay_seconds"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_sqs_queue.orders.delay_seconds = 900"
+     ]
+    ],
+    "answer": [
+     "aws_sqs_queue.orders.delay_seconds"
+    ],
+    "ambiguous": false,
+    "revert_check": null,
+    "changed": [],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.019,
+     "solve": 0.013,
+     "fixes": 0.03,
+     "total": 0.062
+    },
+    "score": "right"
+   },
+   "with_history": {
+    "healthy": false,
+    "failing": [
+     "request POST /orders"
+    ],
+    "causes": {
+     "request POST /orders": [
+      "declared:async_completion_s = 60",
+      "metric:max_duration_s[cctl-ev-orders-worker] = 3.2..3.5",
+      "aws_iam_role_policy.api.statement[Logs] = Allow ['logs:CreateLogStream', 'logs:PutLogEvents'] on arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/cctl-ev-orders-api:*",
+      "aws_iam_role_policy.api.statement[Enqueue] = Allow ['sqs:SendMessage'] on arn:aws:sqs:us-east-1:123456789012:cctl-ev-orders-orders",
+      "aws_sqs_queue.orders.delay_seconds = 900",
+      "aws_iam_role_policy.api.statement[Orders] = Allow ['dynamodb:PutItem', 'dynamodb:GetItem'] on arn:aws:dynamodb:us-east-1:123456789012:table/cctl-ev-orders-orders"
+     ]
+    },
+    "fixes": [
+     [
+      "aws_sqs_queue.orders.delay_seconds"
+     ]
+    ],
+    "fix_detail": [
+     [
+      "aws_sqs_queue.orders.delay_seconds = 900  [changed]"
+     ]
+    ],
+    "answer": [
+     "aws_sqs_queue.orders.delay_seconds"
+    ],
+    "ambiguous": false,
+    "revert_check": "passes",
+    "changed": [
+     "aws_sqs_queue.orders.delay_seconds"
+    ],
+    "unmodeled": [
+     "aws_cloudwatch_log_group.api (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.notifier (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_log_group.worker (type aws_cloudwatch_log_group has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.api_5xx (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_cloudwatch_metric_alarm.dlq_depth (type aws_cloudwatch_metric_alarm has no meaning yet)",
+     "aws_lambda_function.api.env.CACHE_ENDPOINT: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.BASE_MS: read by the code but not used by a modeled call",
+     "aws_lambda_function.worker.env.ITEM_MS: read by the code but not used by a modeled call",
+     "aws_s3_bucket_public_access_block.receipts (type aws_s3_bucket_public_access_block has no meaning yet)"
+    ],
+    "n_facts": 58,
+    "n_settings": 48,
+    "seconds": {
+     "build": 0.036,
+     "solve": 0.012,
+     "fixes": 0.032,
+     "total": 0.105
+    },
+    "score": "right"
+   }
+  }
+ ]
+}

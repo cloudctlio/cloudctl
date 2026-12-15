@@ -1,0 +1,150 @@
+[
+ {
+  "change": "worker timeout 10 -> 60",
+  "mode": "solver only",
+  "quiet": false,
+  "failing": [
+   "request POST /orders"
+  ],
+  "answer": [
+   "aws_sqs_queue.orders.visibility_timeout"
+  ]
+ },
+ {
+  "change": "worker timeout 10 -> 60",
+  "mode": "with history",
+  "quiet": false,
+  "failing": [
+   "request POST /orders"
+  ],
+  "answer": [
+   "aws_lambda_function.worker.timeout"
+  ]
+ },
+ {
+  "change": "api reserved concurrency unset -> 50",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "api reserved concurrency unset -> 50",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "queue visibility 30 -> 120",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "queue visibility 30 -> 120",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "queue delay 0 -> 5 s",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "queue delay 0 -> 5 s",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "stage throttle 30 -> 20 rps",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "stage throttle 30 -> 20 rps",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "worker memory 256 -> 1024",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "worker memory 256 -> 1024",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "extra worker IAM statement (GetItem on table)",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "extra worker IAM statement (GetItem on table)",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "table on-demand -> provisioned 100/100",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "table on-demand -> provisioned 100/100",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "notifier env gets an unused extra var",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "notifier env gets an unused extra var",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "account concurrency 1000 -> 100",
+  "mode": "solver only",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ },
+ {
+  "change": "account concurrency 1000 -> 100",
+  "mode": "with history",
+  "quiet": true,
+  "failing": [],
+  "answer": null
+ }
+]
