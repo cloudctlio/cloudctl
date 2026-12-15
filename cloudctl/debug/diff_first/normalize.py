@@ -415,7 +415,26 @@ def _drop_one(path: str) -> list[str]:
     return [".".join(parts[:i] + parts[i + 1:]) for i in range(1, len(parts) - 1)]
 
 
-def align_keys(e: dict[str, Any], lv: dict[str, Any]) -> dict[str, str]:
+def _own_prefixes(own_type: str) -> list[str]:
+    """``AWS::EC2::SecurityGroup`` -> ["securitygroup", "group"]: the words of the
+    type's own name that APIs put in front of a setting (``GroupDescription``,
+    ``ClusterSettings``) where the IaC says just ``description`` / ``setting``."""
+    last = (own_type or "").split("::")[-1].split("/")[-1]
+    ws = [w.lower() for w in re.findall(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+", last)]
+    return ["".join(ws[i:]) for i in range(len(ws))] if ws else []
+
+
+def _own_prefixed(q: str, k: str, prefixes: list[str]) -> bool:
+    """Live path ``q`` is declared path ``k`` with the type's own word in front of
+    its first part (and maybe a plural s): clustersettings.x vs setting.x."""
+    qh, _, qt = q.partition(".")
+    kh, _, kt = k.partition(".")
+    if qt != kt or not kh:
+        return False
+    return any(qh in (p + kh, p + kh + "s") for p in prefixes)
+
+
+def align_keys(e: dict[str, Any], lv: dict[str, Any], own_type: str = "") -> dict[str, str]:
     """Pair a declared setting with the live setting that is the same thing under
     another spelling, when exactly one candidate fits: a unit word in the name
     (``..._seconds`` / ``...Period``), or one wrapper level only one side has
@@ -426,17 +445,21 @@ def align_keys(e: dict[str, Any], lv: dict[str, Any]) -> dict[str, str]:
     e_only = [k for k in e if k not in lv]
     l_only = [k for k in lv if k not in e]
     taken: set[str] = set()
+    prefixes = _own_prefixes(own_type)
     for k in e_only:
         hits = [q for q in l_only if q not in taken and _stem(q) == _stem(k) and q != k]
         if len(hits) != 1:
             hits = [q for q in l_only if q not in taken and (k in _drop_one(q) or q in _drop_one(k))]
+        if len(hits) != 1 and prefixes:
+            hits = [q for q in l_only if q not in taken and _own_prefixed(q, k, prefixes)]
         if len(hits) == 1:
             pairs[k] = hits[0]
             taken.add(hits[0])
     return pairs
 
 
-def compare_configs(expected: dict, live: dict, max_fields: int = 20) -> tuple[list[dict], dict]:
+def compare_configs(expected: dict, live: dict, max_fields: int = 20,
+                    own_type: str = "") -> tuple[list[dict], dict]:
     """Every setting the IaC declares, compared with the live config.
 
     Declared settings are matched to live ones by normalised name, then by
@@ -460,7 +483,7 @@ def compare_configs(expected: dict, live: dict, max_fields: int = 20) -> tuple[l
         e.pop("state", None)
         lv.pop("state", None)
     pairs = {k: k for k in e if k in lv}
-    pairs.update(align_keys(e, lv))
+    pairs.update(align_keys(e, lv, own_type))
     out: list[dict] = []
     compared = 0
     for k in sorted(pairs):

@@ -89,24 +89,54 @@ def compile_fix(claim, delta, adapter, old_files: dict[str, str], new_files: dic
                        alternative="If the new value was intended, fix what it points at instead.",
                        edit=(delta.file, new_files.get(delta.file, ""), after) if patch else None)
     if delta.introduced_by == OUT_OF_BAND:
-        owner, declared = None, False
+        owner, declared = None, None          # None: the declaration wasn't found
         if adapter is not None:
             loc = adapter.locate(new_files, resource)
             if loc:
                 rel, start, end = loc
                 owner = Owner(adapter.tool, resource, rel, start, end, how="the declaration the live resource came from")
                 body = "\n".join(new_files.get(rel, "").split("\n")[start - 1:end])
-                leaf = delta.setting.split(".")[-1].strip("[]")
-                declared = leaf.lower() in body.lower() or delta.setting == "(resource)"
+                declared = delta.setting == "(resource)" or declares(body, delta.setting)
         cmds = adapter.reapply(resource) if adapter is not None and hasattr(adapter, "reapply") else []
         what = "recreate it" if delta.setting == "(resource)" else f"put {delta.setting} back to {_short(delta.before)}"
-        alt = ("" if declared or delta.setting == "(resource)" else
-               f"The IaC doesn't set {delta.setting}, so a re-apply may not reset it: reset it on the resource, "
-               f"or declare it in the IaC so it can't drift again.")
+        if declared or delta.setting == "(resource)":
+            alt = ""
+        elif declared is False:
+            alt = (f"The IaC doesn't set {delta.setting}, so a re-apply may not reset it: reset it on the resource, "
+                   f"or declare it in the IaC so it can't drift again.")
+        else:
+            alt = (f"I couldn't find {resource}'s declaration to check that it sets {delta.setting}; if it doesn't, "
+                   f"a re-apply won't reset it, so reset it on the resource instead.")
         return FixPlan(claim.id, "reapply_iac", resource, owner,
                        f"{resource} was changed outside the IaC; re-apply the IaC to {what}. The source is already right.",
                        commands=cmds, alternative=alt)
     return FixPlan(claim.id, "none", resource, None, "Provenance unknown; no fix compiled.")
+
+
+def _setting_names(body: str) -> set[str]:
+    """Normalised names of the settings a declaration sets, in any IaC
+    language: ``desired_count = 4`` (HCL), ``DesiredCount: 4`` (YAML/JSON),
+    ``desired_count=4`` (CDK/Pulumi Python), ``desiredCount: 4`` (TypeScript),
+    and HCL blocks (``network_configuration {``)."""
+    import re as _re
+    names = _re.findall(r"""["']?([A-Za-z_][A-Za-z0-9_\-]*)["']?\s*[:=](?!=)""", body or "")
+    names += _re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*\{", body or "", _re.MULTILINE)   # HCL blocks
+    return {_re.sub(r"[^a-z0-9]", "", n.lower()) for n in names}
+
+
+def declares(body: str, setting: str) -> bool:
+    """Does this declaration set ``setting``? The drift path is normalised
+    (``desiredcount``, ``networkconfiguration.subnets``) while the source
+    spells it its own way (``desired_count``, ``DesiredCount``), so names are
+    compared normalised. A nested path counts when its last named part is set;
+    a variable (``var.worker_count``) still counts as set."""
+    import re as _re
+    parts = [p for p in _re.split(r"[.\[\]]", setting or "") if p and not p.isdigit()]
+    if not parts:
+        return False
+    names = _setting_names(body)
+    leaf = _re.sub(r"[^a-z0-9]", "", parts[-1].lower())
+    return leaf in names or any(_re.sub(r"[^a-z0-9]", "", p.lower()) in names for p in parts[:-1])
 
 
 def _short(v, n: int = 50) -> str:

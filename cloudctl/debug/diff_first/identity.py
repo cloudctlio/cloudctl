@@ -55,6 +55,10 @@ KNOWN_PRIMARY_IDS: dict[str, tuple[str, ...]] = {
     "AWS::EC2::VPC": ("VpcId",),
     "AWS::EC2::Subnet": ("SubnetId",),
     "AWS::EC2::RouteTable": ("RouteTableId",),
+    "AWS::EC2::Route": ("RouteTableId", "CidrBlock"),
+    "AWS::EC2::InternetGateway": ("InternetGatewayId",),
+    "AWS::EC2::SubnetRouteTableAssociation": ("Id",),
+    "AWS::SSM::Parameter": ("Name",),
     "AWS::Logs::LogGroup": ("LogGroupName",),
     "AWS::Logs::MetricFilter": ("LogGroupName", "FilterName"),
     "AWS::Logs::SubscriptionFilter": ("FilterName", "LogGroupName"),
@@ -160,6 +164,13 @@ def prop_value(r: Any, prop: str) -> str:
         v = _scalar(refs.get(stem)) or _scalar(_config_value(cfg, stem))
         if v and not (n.endswith("arn") and not v.startswith("arn:")):
             return v
+    # A property of several words that a tool spells with a qualifier in front:
+    # CidrBlock -> destination_cidr_block, GroupId -> security_group_id.
+    if len(re.findall(r"[A-Z][a-z0-9]*", prop)) >= 2 and not n.endswith(("arn", "url")):
+        hits = [_scalar(v) for k, v in cfg.items() if norm_key(k).endswith(n) and norm_key(k) != n]
+        hits = [h for h in hits if h]
+        if len(set(hits)) == 1:
+            return hits[0]
     phys = str(r.physical_id or "")
     if n.endswith("arn"):
         return r.arn or _scalar(_config_value(cfg, "arn")) or (phys if phys.startswith("arn:") else "")

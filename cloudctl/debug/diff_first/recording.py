@@ -48,10 +48,17 @@ class RecordingLive:
     def notes(self) -> list[str]:
         return list(getattr(self.inner, "notes", None) or [])
 
+    @property
+    def resolved_types(self) -> dict[str, str]:
+        return dict(getattr(self.inner, "resolved_types", None) or {})
+
     def read(self, resource: Resource):
         cfg = self.inner.read(resource)
         if cfg is not None:
             self.data["configs"][resource.key] = cfg
+        t = (getattr(self.inner, "resolved_types", None) or {}).get(resource.key)
+        if t:
+            self.data.setdefault("types", {})[resource.key] = t
         return cfg
 
     def discover(self):

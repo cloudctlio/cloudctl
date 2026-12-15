@@ -49,6 +49,10 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
             cfg = live.read(r)
         except Exception:  # noqa: BLE001
             cfg = None
+        resolved = (getattr(live, "resolved_types", None) or {}).get(r.key)
+        if resolved and not r.type.startswith("AWS::"):
+            _adopt_type(r, resolved)
+            stats.setdefault("types_resolved", {})[r.key] = resolved
         if cfg is None:
             stats["unreadable"] += 1
             stats["unreadable_keys"].append(r.key)
@@ -61,7 +65,7 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
         stats["compared"] += 1
         stats["observers_compared"] += int(obs)
         stats["compared_keys"].append(r.key)
-        fields, cov = compare_configs(r.config, cfg)
+        fields, cov = compare_configs(r.config, cfg, own_type=r.type)
         stats["settings_declared"] += cov["declared"]
         stats["settings_compared"] += cov["compared"]
         if cov["not_compared"] and not obs:
@@ -70,3 +74,12 @@ def compute_drift(expected: ExpectedState, live: Any, deadline: float | None = N
             items.append(DriftItem(r.key, r.type, r.label(), fields,
                                    source=f"{expected.kind} vs live", observer=obs))
     return items, stats, configs
+
+
+def _adopt_type(r: Any, aws_type: str) -> None:
+    """The IaC type had no known AWS name; the live read confirmed which AWS type
+    it is, so the rest of the checks (topology, scope, fixes) see it as that."""
+    from cloudctl.debug.diff_first.iac import own_arn, own_name
+    r.type = aws_type
+    r.name = r.name or own_name(aws_type, r.config)
+    r.arn = r.arn or own_arn(aws_type, (r.config or {}).get("arn"))

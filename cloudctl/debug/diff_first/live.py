@@ -52,6 +52,10 @@ class RecordedLive:
                 return t[k]
         return None
 
+    @property
+    def resolved_types(self) -> dict[str, str]:
+        return dict(self.data.get("types") or {})
+
     def read(self, resource: Resource) -> dict | None:
         self.calls.append(f"read:{resource.key}")
         return self._lookup("configs", resource)
@@ -162,16 +166,63 @@ class AwsLive:
         """Read-only registry lookup of a type's schema (for its primary identifier)."""
         return self._c("cloudformation").describe_type(Type="RESOURCE", TypeName=type_name).get("Schema")
 
+    def _list_types(self):
+        """Read-only list of every public AWS resource type name (registry)."""
+        cfn = self._c("cloudformation")
+        token = None
+        while True:
+            kw = {"Visibility": "PUBLIC", "Type": "RESOURCE", "MaxResults": 100,
+                  "Filters": {"Category": "AWS_TYPES"}}
+            if token:
+                kw["NextToken"] = token
+            resp = cfn.list_types(**kw)
+            for t in resp.get("TypeSummaries") or []:
+                yield t.get("TypeName", "")
+            token = resp.get("NextToken")
+            if not token:
+                break
+
+    @property
+    def resolved_types(self) -> dict[str, str]:
+        """resource key -> AWS type, for IaC types that had to be worked out and
+        were then confirmed by reading the resource under that type."""
+        if not hasattr(self, "_resolved"):
+            self._resolved: dict[str, str] = {}
+        return self._resolved
+
     def read(self, resource: Resource) -> dict | None:
         """Cloud Control GetResource, named by the type's own primary identifier
         (see identity.py), so compound-id types (ECS service, API routes) are read
         like any other. Identifiers that aren't built from the full primary id are
-        tried too, but only a full one may conclude the resource is gone."""
+        tried too, but only a full one may conclude the resource is gone.
+
+        An IaC type with no known AWS name (most Terraform/Pulumi types) is
+        worked out from AWS's type registry (aws_types.py); each guess is tried
+        and the first that reads the resource is kept. A guess that finds
+        nothing never concludes the resource is gone."""
+        from dataclasses import replace
+
+        from cloudctl.debug.diff_first.aws_types import (
+            candidate_types,
+            registry_types,
+            terraform_name,
+        )
+        if resource.type.startswith("AWS::"):
+            return self._read_as(resource, trust_gone=True)
+        if not terraform_name(resource.source_type or resource.type):
+            return None
+        reg = registry_types(self._list_types)
+        for t in candidate_types(resource.source_type or resource.type, resource.config, reg):
+            got = self._read_as(replace(resource, type=t), trust_gone=False)
+            if got is not None and got is not NOT_FOUND:
+                self.resolved_types[resource.key] = t
+                return got
+        return None
+
+    def _read_as(self, resource: Resource, trust_gone: bool) -> dict | None:
         from botocore.exceptions import ClientError
 
         from cloudctl.debug.diff_first.identity import identifier_candidates, primary_id
-        if not resource.type.startswith("AWS::"):
-            return None
         props = primary_id(resource.type, self._describe_schema)
         cands = identifier_candidates(resource, props, _cc_identifier(resource))
         gone = False
@@ -190,8 +241,10 @@ class AwsLive:
             except Exception:  # noqa: BLE001
                 break
         native = self._native_read(resource)
+        if native is NOT_FOUND and not trust_gone:
+            return None
         if native is None and gone:
-            return NOT_FOUND
+            return NOT_FOUND if trust_gone else None
         return native
 
     def _native_read(self, r: Resource) -> dict | None:

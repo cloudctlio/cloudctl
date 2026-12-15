@@ -348,6 +348,10 @@ class MultiCloudLive:
     def now(self) -> datetime:
         return self.aws.now() if hasattr(self.aws, "now") else datetime.now(timezone.utc)
 
+    @property
+    def resolved_types(self) -> dict[str, str]:
+        return dict(getattr(self.aws, "resolved_types", None) or {})
+
     def read(self, resource: Resource):
         cloud = cloud_of_type(resource.type, resource.source_type)
         self.used.add(cloud)
