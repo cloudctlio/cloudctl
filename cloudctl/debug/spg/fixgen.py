@@ -107,9 +107,13 @@ def compile_fix(claim, delta, adapter, old_files: dict[str, str], new_files: dic
         else:
             alt = (f"I couldn't find {resource}'s declaration to check that it sets {delta.setting}; if it doesn't, "
                    f"a re-apply won't reset it, so reset it on the resource instead.")
-        return FixPlan(claim.id, "reapply_iac", resource, owner,
-                       f"{resource} was changed outside the IaC; re-apply the IaC to {what}. The source is already right.",
-                       commands=cmds, alternative=alt)
+        if declared is False:
+            summary = (f"{resource} was changed outside the IaC, and the IaC doesn't set {delta.setting}: "
+                       f"put {delta.setting} back to {_short(delta.before)} on the resource, then declare it in the IaC.")
+        else:
+            summary = f"{resource} was changed outside the IaC; re-apply the IaC to {what}. The source is already right."
+        return FixPlan(claim.id, "reapply_iac", resource, owner, summary,
+                       commands=cmds, alternative=alt, declared=declared)
     return FixPlan(claim.id, "none", resource, None, "Provenance unknown; no fix compiled.")
 
 

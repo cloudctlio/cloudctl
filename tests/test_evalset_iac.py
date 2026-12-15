@@ -139,9 +139,10 @@ class TestScorer:
         assert row["iac"] == "terraform"
 
     def test_report_has_a_tool_table(self):
-        rows = [score.score_one(RAW[f.id], {"root_cause": "x"}, {"iac": f.iac}) for f in FAULTS[:8]]
+        rows = [score.score_one(RAW[f.id], {"root_cause": "x"}, {"iac": f.iac, "symptom_seen": True}) for f in FAULTS[:8]]
         agg = score.aggregate(rows)
-        assert set(agg["by_iac"]) == {f.iac for f in FAULTS[:8]}
+        # the tool table covers the headline set: faults whose problem showed (controls are kept apart)
+        assert set(agg["by_iac"]) == {f.iac for f in FAULTS[:8] if not f.gt.get("expect_no_fault")}
         assert "IaC tool" in score.report_md(rows, agg)
 
 

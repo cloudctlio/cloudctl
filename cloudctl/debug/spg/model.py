@@ -114,6 +114,10 @@ class FixPlan:
     # (file, text before, text after) of a source fix; the engine chains
     # fixes in one file, so "before" is the text after earlier fixes
     edit: tuple | None = None
+    # for drift: does the IaC set the drifted setting? False means a re-apply
+    # may leave the live value as it is (CloudFormation only sends what changed
+    # in the template); None means the declaration wasn't checked
+    declared: bool | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)

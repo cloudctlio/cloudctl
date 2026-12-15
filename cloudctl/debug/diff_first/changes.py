@@ -113,9 +113,12 @@ def too_new(t: datetime | None, metrics_end: datetime | None) -> bool:
     return bool(t and metrics_end and t > metrics_end - timedelta(seconds=SHOW_DELAY_S))
 
 
-# Verbs that take something away. A call like this can leave a lasting fault
-# without setting any value, so it is never treated as a one-off action.
-_TAKES_AWAY = ("Delete", "Remove", "Detach", "Revoke", "Disassociate", "Deregister")
+# Verbs that take something away or switch something off (DisableRule,
+# StopInstances, SuspendProcesses). A call like this can leave a lasting fault
+# without setting any value, so it is never treated as a one-off action, even
+# when the setting it flips is one the IaC leaves at its default.
+_TAKES_AWAY = ("Delete", "Remove", "Detach", "Revoke", "Disassociate", "Deregister",
+               "Disable", "Stop", "Suspend", "Pause", "Deactivate")
 
 
 def classify(changes: list[Change], window: IncidentWindow,

@@ -5,8 +5,10 @@ Runs with no model, no cloud account and no IaC binary:
     catalog gives it (and, with --all-terraform, on Terraform too); the
     untouched copy stands in for the IaC's previous version (git history);
   * hand-change faults get the live drift their driver action leaves, written
-    out here because there is no live account. That drift is synthetic, and the
-    report says so;
+    out here because there is no live account. The changed setting is synthetic,
+    but it goes through the same compare step live runs use, and the IaC side
+    holds it only when the fault's IaC declares it (until Dec 15 the bench handed
+    the drift straight to the engine, which hid a gap live runs had: p04);
   * the engine gets only the user's symptom, never the written root cause;
   * results are scored with the evalset scorer (score.py), the same one live
     runs use, and every source fix is checked with `git apply`.
@@ -97,16 +99,45 @@ def _declared_value(fm, key: str):
     return None
 
 
+def _nest(path: str, value) -> dict:
+    out: dict = {}
+    cur = out
+    parts = path.split(".")
+    for k in parts[:-1]:
+        cur = cur.setdefault(k, {})
+    cur[parts[-1]] = value
+    return out
+
+
 def drift_for(fault, fm) -> list[Delta]:
+    """The drift a live run would report for the driver's hand change. Only the
+    setting is synthetic: it goes through the same compare step live runs use
+    (normalize.compare_configs), with the expected side holding the setting only
+    when the fault's IaC declares it. So a setting the IaC leaves unset is seen
+    only if the compare step itself catches it (the p04 gap), as live."""
+    from cloudctl.debug.diff_first.normalize import compare_configs
+    from cloudctl.debug.spg.fixgen import declares
     prefix = f"cctl-ev-{fault.id}"
     out = []
     for ph in fault.phases:
         for a in ph.get("aws", []):
             for addr, setting, before, after in _rows(a["action"], a.get("args", {}), prefix):
+                tool_addr = _to_tool(addr, fault, fm)
+                src = "live drift (synthetic: from the driver action, through the compare step)"
+                if setting == "(resource)":
+                    out.append(Delta(tool_addr, setting, before, after, OUT_OF_BAND, tool=fault.iac, source=src))
+                    continue
                 if before is None and setting.startswith("environment.variables."):
                     before = _declared_value(fm, setting.rsplit(".", 1)[1])
-                out.append(Delta(_to_tool(addr, fault, fm), setting, before, after, OUT_OF_BAND,
-                                 tool=fault.iac, source="live drift (synthetic: from the driver action)"))
+                body = (fm.decls.get(tool_addr) or {}).get("text") or ""
+                expected = {"_id": tool_addr}
+                if before is not None and declares(body, setting):
+                    expected.update(_nest(setting, before))
+                live = {"_id": tool_addr, **_nest(setting, after)}
+                fields, _ = compare_configs(expected, live)
+                for f in fields:
+                    out.append(Delta(tool_addr, f["field"], f["expected"], f["live"], OUT_OF_BAND,
+                                     tool=fault.iac, source=src))
     return out
 
 

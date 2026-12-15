@@ -45,6 +45,13 @@ def _steps(c: Cause) -> list[str]:
         out = [f"Apply the IaC fix at {where}: {f.summary}"]
         out += [f"Then re-apply with the IaC tool: {x}" for x in f.commands[:2]]
         return out
+    if f.direction == "reapply_iac" and f.declared is False:
+        to = c.need.needed if c.need.needed is not None else d.before
+        out = [f"{c.resource} was changed outside the IaC (drift), and the IaC doesn't set {d.setting}, so a re-apply "
+               f"may leave it as it is. Put {d.setting} back" + (f" to {nd._v(to)}" if to is not None else "") +
+               " on the resource itself, then declare it in the IaC so it can't drift again."]
+        out += [f"Then check with the IaC tool that nothing else drifted: {x}" for x in f.commands[:1]]
+        return out
     if f.direction == "reapply_iac":
         out = [f"{c.resource} was changed outside the IaC (drift); the IaC is already right, so make no IaC edit. "
                f"Re-apply the IaC to put {d.setting} back" + (f" to {nd._v(c.need.needed or d.before)}" if (c.need.needed or d.before) is not None else "") + "."]

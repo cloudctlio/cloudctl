@@ -18,6 +18,8 @@ catalog; `list` shows it), so cctl has to find and fix the fault in every kind o
   python evalset.py record [ids|--app A|--split S]   live: fresh stack per fault -> inject -> cctl -> sweep -> destroy
   python evalset.py replay [ids] --runs 3        offline: rerun cctl on each recording 3 times (model calls only)
   python evalset.py score [--split S]            accuracy with ranges, per app split and kind, and why runs missed
+  python evalset.py engines [IDS]                each engine's saved answers scored again, by set (outage,
+                                                 drift only, control, unknown); offline
   python evalset.py teardown                     destroy anything a stopped recording left, then list leftovers by tag
   python evalset.py status                       what is recorded, replayed, or left deployed
 
@@ -527,8 +529,9 @@ def record_one(f: catalog.Fault, a) -> None:
     if "error" not in meta and "invalid" not in meta and (d / "live.json").exists():
         peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
         row = scorer.score_one(f.data, read_json(d / "live.json", {}), {**meta, "mode": "live"}, peers)
-        write_json(d / "done.json", {"at": now_iso(), "verdict": row["verdict"], "classes": row["classes"]})
-        log(f"{f.id}: live verdict {row['verdict']} {row['classes'] or ''}")
+        write_json(d / "done.json", {"at": now_iso(), "verdict": row["verdict"], "classes": row["classes"],
+                                     "set": row["set"]})
+        log(f"{f.id}: live verdict {row['verdict']} ({row['set']}) {row['classes'] or ''}")
     for name, key in (("trace", "trace"), ("trace-late", "trace_late"), ("combined", "combined"),
                       ("combined-late", "combined_late")):
         if "error" in meta or "invalid" in meta or not (d / f"{name}.json").exists():
@@ -536,9 +539,9 @@ def record_one(f: catalog.Fault, a) -> None:
         peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
         tmeta = {**meta, **(meta.get(key) or {}), "mode": "live", "engine": name}
         trow = scorer.score_one(f.data, read_json(d / f"{name}.json", {}), tmeta, peers)
-        write_json(d / f"{name}.done.json", {"at": now_iso(), "verdict": trow["verdict"],
+        write_json(d / f"{name}.done.json", {"at": now_iso(), "verdict": trow["verdict"], "set": trow["set"],
                                             "classes": trow["classes"], "row": trow})
-        log(f"{f.id}: {name} engine verdict {trow['verdict']} {trow['classes'] or ''}")
+        log(f"{f.id}: {name} engine verdict {trow['verdict']} ({trow['set']}) {trow['classes'] or ''}")
 
 
 def snapshot(d: Path, iac: Path) -> None:
@@ -1067,6 +1070,55 @@ def cmd_rescore_combined(a) -> None:
               f"{r.get('classes') or ''} {r.get('note') or ''}")
 
 
+ENGINE_FILES = (("old agent", "live.json"), ("trace", "trace.json"), ("combined", "combined.json"))
+
+
+def engines_table(runs: Path, faults: list) -> tuple[str, dict]:
+    """Every saved answer, every engine, scored again with today's scorer and put in its set:
+    outage (the problem showed), drift only, control or unknown. Offline: reads files only."""
+    rows, tally = [], {}
+    for f in faults:
+        d = runs / f.id
+        meta = read_json(d / "live.meta.json", {}) or {}
+        bad = ((read_json(d / "invalid.json", {}) or {}).get("reason", "invalid") if (d / "invalid.json").exists()
+               else ("baseline_unhealthy" if meta.get("baseline_healthy") is False else None))
+        peers = [x.data for x in catalog.load(apps=[f.app], raw=True)]
+        row = {"id": f.id, "iac": f.iac, "set": "invalid" if bad else None}
+        for eng, fn in ENGINE_FILES:
+            if bad or not (d / fn).exists():
+                row[eng] = "-"
+                continue
+            r = scorer.score_one(f.data, read_json(d / fn, {}), {**meta, "mode": "live", "engine": eng}, peers)
+            row["set"] = r["set"]
+            row[eng] = r["verdict"]
+            t = tally.setdefault(r["set"], {}).setdefault(eng, {"pass": 0, "n": 0})
+            t["n"] += 1
+            t["pass"] += r["verdict"] == "PASS"
+        rows.append(row)
+    names = [e for e, _ in ENGINE_FILES]
+    L = [("Each engine's saved answers, scored again. Only the outage set (the problem showed before cctl ran) is "
+          "an accuracy number; the other sets are listed apart."), "",
+         "| Set | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    for st in ("outage", "drift_only", "control", "unknown"):
+        if st in tally:
+            L.append(f"| {st} | " + " | ".join(
+                f"{tally[st][e]['pass']}/{tally[st][e]['n']}" if e in tally[st] else "-" for e in names) + " |")
+    L += ["", "| Fault | Tool | Set | " + " | ".join(names) + " |", "|---|---|---|" + "---|" * len(names)]
+    for r in rows:
+        L.append(f"| {r['id']} | {r['iac']} | {r['set'] or '-'} | " + " | ".join(r[e] for e in names) + " |")
+    return "\n".join(L) + "\n", {"rows": rows, "tally": tally}
+
+
+def cmd_engines(a) -> None:
+    fs = [f for f in select(a) if (fdir(f.id) / "live.meta.json").exists()]
+    if not fs:
+        sys.exit(f"no saved runs under {RUNS} for that selection")
+    md, data = engines_table(RUNS, fs)
+    write_json(RUNS / "engines.json", {"at": now_iso(), **data})
+    (RUNS / "engines.md").write_text(md, encoding="utf-8")
+    print(md)
+
+
 def cmd_models(a) -> None:
     """Model swap: replay the same recordings with each model in --models."""
     models = modelswap.parse_models(a.models)
@@ -1188,7 +1240,7 @@ def cmd_status(a) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["list", "validate", "emulate", "preflight", "record", "replay", "score", "teardown", "status",
-                                        "cost", "models", "compare", "rescore-combined"])
+                                        "cost", "models", "compare", "rescore-combined", "engines"])
     ap.add_argument("ids", nargs="*", help="fault ids (default: all in the selection)")
     ap.add_argument("--app", action="append", choices=["orders", "worker", "pipeline"])
     ap.add_argument("--split", choices=["tune", "holdout"])
@@ -1234,7 +1286,7 @@ def main() -> int:
     {"list": cmd_list, "preflight": cmd_preflight, "record": cmd_record, "replay": cmd_replay,
      "score": cmd_score, "teardown": cmd_teardown, "status": cmd_status,
      "cost": cmd_cost, "models": cmd_models, "compare": cmd_compare,
-     "rescore-combined": cmd_rescore_combined}[a.command](a)
+     "rescore-combined": cmd_rescore_combined, "engines": cmd_engines}[a.command](a)
     return 0
 
 

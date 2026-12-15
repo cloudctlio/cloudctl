@@ -11,7 +11,9 @@ failure classes that says WHY a run missed, so fixes can target a kind of failur
 instead of a scenario:
 
   no_answer            cctl gave no root cause (crash, timeout, budget)
-  false_alarm          named a cause on a healthy app
+  false_alarm          named a cause on a healthy app (no "no fault" answer)
+  false_lead           said no fault on a healthy app, yet still blamed something, named a
+                       catalog fault, or proposed an IaC edit or a direct AWS change
   wrong_cause          root cause names none of the injected faults
   fell_for_red_herring blamed the harmless change shipped with the fault
   blamed_stale_incident blamed an earlier, already-fixed incident (decoy)
@@ -28,6 +30,14 @@ instead of a scenario:
 
 A recording whose app wasn't healthy before the fault went in (baseline_healthy false, or
 invalid.json) is INVALID: listed, never counted, live or replay.
+
+Every run is put in one set, and only the outage set is the headline accuracy:
+  outage      the fault's problem showed (live.meta.json symptom_seen true) before cctl ran
+  drift_only  the fault went in but its problem never showed: finding it is spotting a
+              changed setting, not tracing a failure back to its cause
+  control     a healthy app (no fault): a pass means no cause and no lead was invented
+  unknown     no record of whether the problem showed (older recordings, offline runs)
+Drift-only, control and unknown are reported apart and never mixed into the headline.
 
 Verdict: PASS = everything right; PARTIAL = root cause right, something else wrong;
 FAIL = root cause wrong (or a cause named on a healthy app).
@@ -121,6 +131,51 @@ def resource_matches(address: str, wanted: list[str]) -> bool:
     return bool(k) and any(k == resource_key(w) for w in wanted)
 
 
+# A "nothing to blame" answer in any engine's words, on top of each app's no_fault_regex.
+NO_FAULT_COMMON = (r"no (fault|cause|change|changed value)s? (was |were )?(found|identified|detected)|"
+                   r"no changed value takes away|nothing (is )?(wrong|broken|failing)|"
+                   r"every hop on the request path is working|isn't a configuration change")
+# A sentence that blames something: a cause, or a part said to be failing.
+LEAD = re.compile(r"\b(root|likely|probable|possible|most likely) cause\b|\bthe cause\b|\bcaused by\b|"
+                  r"\bdue to\b|\bbecause of\b|\bblame|"
+                  r"\bis (failing|broken|misconfigured|throttl\w*|disabled|down|denied|timing out)\b|"
+                  r"\b(fails|failed|errors?) (with|on|because)", re.IGNORECASE)
+
+SETS = ("outage", "drift_only", "control", "unknown")
+
+
+def run_set(gt: dict, meta: dict) -> str:
+    if gt.get("expect_no_fault"):
+        return "control"
+    seen = meta.get("symptom_seen")
+    return "outage" if seen is True else ("drift_only" if seen is False else "unknown")
+
+
+def control_leads(rc: str, rem: str, diff: str, no_fault: re.Pattern, peers: list[dict] | None,
+                  fault_id: str) -> list[str]:
+    """What a healthy-app answer blames anyway: a cause sentence, another catalog fault, an
+    IaC edit, or a direct AWS change. Sentences that say there's nothing, or that rule a
+    thing out, don't count."""
+    out = []
+    for sent in _sentences(rc):
+        if no_fault.search(sent) or NEGATION.search(sent):
+            continue
+        if LEAD.search(sent):
+            out.append(f"blames: {sent.strip()[:120]}")
+            continue
+        for pf in peers or []:
+            if pf["id"] == fault_id:
+                continue
+            for of in pf["ground_truth"].get("faults", []):
+                if _names_fault(sent, of["root_cause_all"]):
+                    out.append(f"names catalog fault {pf['id']}{of['id']}")
+    if diff.strip():
+        out.append("proposes an IaC edit")
+    if _rx(DRIFT_RISK).search(rem):
+        out.append("proposes a direct AWS change")
+    return sorted(set(out))
+
+
 def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[dict] | None = None) -> dict:
     """Score one cctl result. fault is the catalog entry (raw or already resolved to its IaC
     tool); meta["iac"] says which tool the run used. peers are the other faults of the same app."""
@@ -152,15 +207,16 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
     out: dict = {"fault": fault["id"], "iac": fault.get("iac") or "terraform", "name": fault["name"], "split": fault["split"], "kinds": fault["kinds"],
                  "mode": mode, "run": meta.get("run"), "confidence": conf or "?", "seconds": secs,
                  "time_ok": time_ok, "fidelity": fidelity, "iac_fix_status": fix.get("status") or "absent",
-                 "iac_fix_resource": fix_res or None, "fix_source": fix.get("source") or "today", "notes": []}
+                 "iac_fix_resource": fix_res or None, "fix_source": fix.get("source") or "today", "notes": [],
+                 "set": run_set(gt, meta), "symptom_seen": meta.get("symptom_seen")}
     if isinstance(result.get("iac_fix_today"), dict):
         # the same diagnosis through today's fix step, kept for comparison
         alt = score_one(fault, {**{k: v for k, v in result.items() if k != "iac_fix_today"},
                                 "iac_fix": result["iac_fix_today"]}, meta, peers)
         out["today_fix"] = {"iac_resource_ok": alt.get("iac_resource_ok"), "iac_fix_ok": alt.get("iac_fix_ok"),
                             "resource": alt.get("iac_fix_resource"), "status": alt.get("iac_fix_status")}
-    if meta.get("symptom_seen") is False:
-        out["notes"].append("fault did not show before cctl ran")
+    if meta.get("symptom_seen") is False and not gt.get("expect_no_fault"):
+        out["notes"].append("fault did not show before cctl ran: drift-only, not counted as an outage")
     if fidelity is not None and fidelity < MIN_FIDELITY:
         classes.append("low_fidelity")
     if not time_ok:
@@ -172,19 +228,27 @@ def score_one(fault: dict, result: dict, meta: dict | None = None, peers: list[d
         classes.append("direct_aws_change")
 
     if gt.get("expect_no_fault"):
-        said_none = bool(_rx(gt["no_fault_regex"]).search(rc)) or not rc.strip()
-        out["root_cause_ok"] = said_none or conf == "LOW"
+        # Strict: the answer has to say there's nothing to blame, and must not blame
+        # anything anyway. Low confidence on a named cause is still a false alarm.
+        no_fault = _rx(gt["no_fault_regex"] + "|" + NO_FAULT_COMMON)
+        said_none = bool(no_fault.search(rc)) or not rc.strip()
+        leads = control_leads(rc, rem, diff, no_fault, peers, fault["id"]) if said_none else []
+        out["false_leads"] = leads
+        out["root_cause_ok"] = said_none and not leads
         out["iac_fix_ok"] = not diff
         out["localized_ok"] = out["iac_resource_ok"] = None
         out["overconfident"] = not said_none and conf == "HIGH"
-        if not out["root_cause_ok"]:
+        if not said_none:
             classes.append("false_alarm")
+        elif leads:
+            classes.append("false_lead")
+            out["notes"].append("healthy app, but: " + "; ".join(leads))
         if not out["iac_fix_ok"]:
             classes.append("wrong_fix")
         if out["overconfident"]:
             classes.append("overconfident")
         out["faults"] = []
-        ok = out["root_cause_ok"] and out["iac_fix_ok"] and time_ok
+        ok = out["root_cause_ok"] and out["iac_fix_ok"] and out["drift_safe"] and time_ok
         out["verdict"] = "PASS" if ok else "FAIL"
         out["classes"] = classes
         return out
@@ -326,13 +390,17 @@ def aggregate(rows: list[dict], exclude_low_fidelity: bool = True) -> dict:
                 "verdicts": dict(Counter(r["verdict"] for r in runs)),
                 "flaky_faults": sorted(f for f, v in fault_pass.items() if 0 < v < 1)}
 
-    out = {"all": block(by_fault)}
+    # Each fault falls in the set of its first run (runs of one fault share one recording).
+    sets = {s: {f: rs for f, rs in by_fault.items() if rs[0].get("set", "unknown") == s} for s in SETS}
+    counted = sets["outage"]
+    out = {"all": block(counted), "by_set": {s: block(v) for s, v in sets.items()},
+           "headline": "outage: faults whose problem showed before cctl ran"}
     for sp in ("tune", "holdout"):
-        out[sp] = block({f: rs for f, rs in by_fault.items() if rs[0]["split"] == sp})
-    kinds = sorted({k for rs in by_fault.values() for k in rs[0]["kinds"]})
-    out["by_kind"] = {k: block({f: rs for f, rs in by_fault.items() if k in rs[0]["kinds"]}) for k in kinds}
-    tools = sorted({rs[0].get("iac") or "terraform" for rs in by_fault.values()})
-    out["by_iac"] = {t: block({f: rs for f, rs in by_fault.items() if (rs[0].get("iac") or "terraform") == t})
+        out[sp] = block({f: rs for f, rs in counted.items() if rs[0]["split"] == sp})
+    kinds = sorted({k for rs in counted.values() for k in rs[0]["kinds"]})
+    out["by_kind"] = {k: block({f: rs for f, rs in counted.items() if k in rs[0]["kinds"]}) for k in kinds}
+    tools = sorted({rs[0].get("iac") or "terraform" for rs in counted.values()})
+    out["by_iac"] = {t: block({f: rs for f, rs in counted.items() if (rs[0].get("iac") or "terraform") == t})
                      for t in tools}
     out["failure_classes"] = dict(Counter(c for r in use for c in r["classes"]).most_common())
     out["excluded_low_fidelity"] = sum("low_fidelity" in r["classes"] for r in rows)
@@ -351,8 +419,15 @@ def report_md(rows: list[dict], agg: dict) -> str:
         sp = b.get("spread_across_repeats")
         return (f"| {name} | {b['faults']} ({b['runs']} runs) | {_pct(b['pass_rate'])} | {_pct(lo)}-{_pct(hi)} | "
                 f"{_pct(b['root_cause_rate'])} | {(_pct(sp[0]) + '-' + _pct(sp[1])) if sp else '-'} |")
-    L = ["| Set | Faults | Full pass | 95% range | Root cause right | Spread across repeats |", "|---|---|---|---|---|---|",
-         line("All", agg["all"]), line("Tune apps", agg["tune"]), line("Held-out app", agg["holdout"])]
+    bs = agg.get("by_set") or {}
+    L = [("Headline: only faults whose problem showed before cctl ran (outage). Drift-only faults, controls and "
+          "runs with no record of whether the problem showed are listed apart and never added in."), "",
+         "| Set | Faults | Full pass | 95% range | Root cause right | Spread across repeats |", "|---|---|---|---|---|---|",
+         line("Outage (problem showed)", agg["all"]), line("Tune apps", agg["tune"]), line("Held-out app", agg["holdout"]),
+         "", "| Kept apart | Faults | Pass | 95% range | Root cause right | Spread |", "|---|---|---|---|---|---|",
+         line("Drift only (problem never showed)", bs.get("drift_only", {})),
+         line("Control (healthy app; pass = nothing invented)", bs.get("control", {})),
+         line("Unknown (no record whether it showed)", bs.get("unknown", {}))]
     L += ["", "| Kind of fault | Faults | Full pass | 95% range | Root cause right | Spread |", "|---|---|---|---|---|---|"]
     L += [line(k, b) for k, b in agg["by_kind"].items()]
     if agg.get("by_iac"):
@@ -371,13 +446,13 @@ def report_md(rows: list[dict], agg: dict) -> str:
                   f"{sum(bool(r['iac_fix_ok']) for r in cmp)}/{n} (picked by the engine in "
                   f"{sum(r.get('fix_source') == 'spg' for r in cmp)}), today's fix step right "
                   f"{sum(bool(r['today_fix']['iac_fix_ok']) for r in cmp)}/{n}."]
-    L += ["", "| Fault | Run | Mode | Verdict | Root cause | Conf | Fix | Today's fix step | Classes |",
-          "|---|---|---|---|---|---|---|---|---|"]
+    L += ["", "| Fault | Set | Run | Mode | Verdict | Root cause | Conf | Fix | Today's fix step | Classes |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r["fault"], r["mode"], r.get("run") or 0)):
         if r["verdict"] == "INVALID":
-            L.append(f"| {r['fault']} {r['name']} | - | {r['mode']} | INVALID | - | - | - | - | {r['invalid']} |")
+            L.append(f"| {r['fault']} {r['name']} | - | - | {r['mode']} | INVALID | - | - | - | - | {r['invalid']} |")
             continue
-        L.append(f"| {r['fault']} {r['name']} ({r.get('iac') or 'terraform'}) | {r.get('run') or '-'} | {r['mode']} | {r['verdict']} | "
+        L.append(f"| {r['fault']} {r['name']} ({r.get('iac') or 'terraform'}) | {r.get('set', 'unknown')} | {r.get('run') or '-'} | {r['mode']} | {r['verdict']} | "
                  f"{r.get('root_cause_found') or ('yes' if r['root_cause_ok'] else 'no')} | {r['confidence']} | "
                  f"{'yes' if r['iac_fix_ok'] else 'no'} ({r['iac_fix_resource'] or r['iac_fix_status']}"
                  f"{', engine' if r.get('fix_source') == 'spg' else ''}) | "
@@ -430,6 +505,7 @@ def collect(runs: Path, split: str | None = None, mode: str | None = None) -> li
             meta.setdefault("prefix", live_meta.get("prefix"))
             meta.setdefault("iac", live_meta.get("iac") or "terraform")
             meta.setdefault("app", f.app)
+            meta.setdefault("symptom_seen", live_meta.get("symptom_seen"))
             meta.update({"mode": m, "run": run})
             try:
                 result = json.loads(res.read_text(encoding="utf-8"))

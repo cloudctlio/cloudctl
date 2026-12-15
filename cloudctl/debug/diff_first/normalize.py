@@ -365,6 +365,149 @@ def loose_equal(a: Any, b: Any, depth: int = 0) -> bool:
     return a == b
 
 
+# ── Unresolved references in the declared side ───────────────────────────────
+# A CloudFormation/CDK template keeps references (Ref, Fn::GetAtt, Fn::Sub,
+# Fn::Join...) inside lists and policy documents, where the loader can't put
+# the deployed value in. Such a reference stands for a value only the deploy
+# knew: it matches whatever the cloud has there, and the rest of the value
+# still has to match. Fn::Sub / Fn::Join keep their literal text, so
+# "${Prefix}-uploads" still has to end in "-uploads".
+
+def _ref_kind(v: Any) -> str:
+    """Canonical (norm_key'd) single-key reference dict -> its function name, else ""."""
+    if not (isinstance(v, dict) and len(v) == 1):
+        return ""
+    (k, arg), = v.items()
+    if k == "ref" and isinstance(arg, str):
+        return k
+    if k == "condition" and isinstance(arg, str):
+        return k
+    if k.startswith("fn") and k[2:] in ("getatt", "sub", "join", "importvalue", "select", "if", "findinmap",
+                                         "base64", "getazs", "split", "cidr", "transform"):
+        return k
+    return ""
+
+
+def _ref_pattern(v: Any) -> re.Pattern | None:
+    """A regex for what a Fn::Sub / Fn::Join produces, from its literal parts."""
+    kind = _ref_kind(v)
+    arg = next(iter(v.values())) if kind else None
+    parts: list[str] = []
+    if kind == "fnsub":
+        tmpl = arg[0] if isinstance(arg, list) and arg else arg
+        if not isinstance(tmpl, str):
+            return None
+        for i, piece in enumerate(re.split(r"\$\{[^}]*\}", tmpl)):
+            if i:
+                parts.append(".+")
+            parts.append(re.escape(piece))
+    elif kind == "fnjoin" and isinstance(arg, list) and len(arg) == 2 and isinstance(arg[1], list):
+        sep = re.escape(str(arg[0]))
+        bits = [".+" if _ref_kind(x) else re.escape(str(x)) for x in arg[1]]
+        parts.append(sep.join(bits))
+    else:
+        return None
+    try:
+        return re.compile("^" + "".join(parts) + "$", re.IGNORECASE | re.DOTALL)
+    except re.error:
+        return None
+
+
+def has_refs(v: Any, depth: int = 0) -> bool:
+    if depth > 10:
+        return False
+    if _ref_kind(v):
+        return True
+    if isinstance(v, dict):
+        return any(has_refs(x, depth + 1) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return any(has_refs(x, depth + 1) for x in v)
+    return False
+
+
+def match_with_refs(expected: Any, live: Any, depth: int = 0) -> bool:
+    """``expected`` (canonical) equals ``live`` (canonical) where every
+    unresolved reference in ``expected`` stands for any value (Sub/Join: any
+    value with the same literal text)."""
+    if depth > 10:
+        return False
+    if _ref_kind(expected):
+        pat = _ref_pattern(expected)
+        if pat is None:
+            return True
+        return isinstance(live, str) and bool(pat.match(live)) or not isinstance(live, str)
+    if isinstance(expected, dict):
+        if not isinstance(live, dict) or set(expected) - set(live):
+            return False
+        return all(match_with_refs(expected[k], live[k], depth + 1) for k in expected)
+    if isinstance(expected, (list, tuple)):
+        if not isinstance(live, (list, tuple)):
+            return len(expected) == 1 and match_with_refs(expected[0], live, depth + 1)
+        if len(expected) != len(live):
+            return False
+        unused = list(live)
+        # plain items first, so a reference doesn't take the item a literal needs
+        for x in sorted(expected, key=lambda x: has_refs(x)):
+            hit = next((i for i, y in enumerate(unused) if match_with_refs(x, y, depth + 1)), None)
+            if hit is None:
+                return False
+            unused.pop(hit)
+        return True
+    return expected == live or loose_equal(expected, live, depth + 1)
+
+
+# ── Switches the IaC leaves at their default ─────────────────────────────────
+# An IaC that doesn't set a resource's on/off switch gets the cloud's default,
+# and for the switch that decides whether a resource works at all (an
+# EventBridge rule's State, an event source mapping's Enabled, a function's
+# reserved concurrency) the default is on. Found off live, with the IaC
+# silent, someone switched it off outside the IaC: that is drift even though
+# no declared setting changed. Only top-level switches count: nested feature
+# flags (versioning, encryption) default to off as often as on.
+_SWITCH_KEYS = {"state", "enabled", "isenabled", "status", "active"}
+_OFF_WORDS = {"disabled", "disabling", "suspended", "paused", "stopped", "stopping", "off"}
+# "Inactive" is an off switch only as a Status (an ECS cluster or task
+# definition taken out of use). A Lambda function's State goes Inactive by
+# itself when it sits idle and wakes on the next call, so it isn't one.
+_OFF_STATUS_WORDS = _OFF_WORDS | {"inactive"}
+_ZERO_MEANS_OFF = ("reservedconcurrentexecutions", "desiredcount")
+
+
+def _off_value(key: str, v: Any) -> Any:
+    """What the switch is when on, if ``v`` (live) is the off position; else None."""
+    if key in _SWITCH_KEYS:
+        if v is False:
+            return True
+        words = _OFF_STATUS_WORDS if key == "status" else _OFF_WORDS
+        if isinstance(v, str) and v.strip().lower() in words:
+            low = v.strip().lower()
+            on = "active" if low == "inactive" else "enabled"
+            w = v.strip()
+            return on.upper() if w.isupper() else on.title() if w.istitle() else on
+        return None
+    if key.endswith(_ZERO_MEANS_OFF) and isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+        return "not limited (IaC default)"
+    return None
+
+
+def undeclared_switches_off(expected_flat: dict[str, Any], live_raw: dict[str, Any]) -> list[dict]:
+    """Top-level switches found off live that the IaC doesn't set at all."""
+    declared = {k.split(".")[0] for k in expected_flat}
+    if declared & _SWITCH_KEYS:
+        # the IaC sets one spelling of the switch: compared as declared already
+        return []
+    out = []
+    for k, v in live_raw.items():
+        if "." in k or k in declared:
+            continue
+        on = _off_value(k, v)
+        if on is not None:
+            out.append({"field": k, "expected": on, "live": v, "undeclared": True,
+                        "note": "the IaC doesn't set this, so it was created at the default (on); "
+                                "it is off live"})
+    return out
+
+
 def _alias(flat: dict[str, Any]) -> dict[str, Any]:
     """Add the Enabled spelling when only a State word is present (and back)."""
     out = dict(flat)
@@ -478,7 +621,8 @@ def compare_configs(expected: dict, live: dict, max_fields: int = 20,
     Returns (differences, coverage) where coverage says how many declared
     settings were compared and which ones had no live counterpart."""
     e = _alias(flatten(expected))
-    lv = _alias(flatten(live))
+    live_raw = flatten(live)
+    lv = _alias(live_raw)
     if "enabled" in e and "enabled" in lv:
         e.pop("state", None)
         lv.pop("state", None)
@@ -492,7 +636,8 @@ def compare_configs(expected: dict, live: dict, max_fields: int = 20,
             continue
         compared += 1
         if (ev != lv_ and not loose_equal(ev, lv_) and not _same_name(k, ev, lv_)
-                and not _same_switch(ev, lv_)) and len(out) < max_fields:
+                and not _same_switch(ev, lv_)
+                and not (has_refs(ev) and match_with_refs(ev, lv_))) and len(out) < max_fields:
             out.append({"field": k, "expected": ev, "live": lv_})
     matched_parents: dict[str, int] = {}
     for k in pairs:
@@ -520,7 +665,10 @@ def compare_configs(expected: dict, live: dict, max_fields: int = 20,
             compared += 1
             continue
         unmatched.append(k)
-    return out, {"declared": compared + len(unmatched), "compared": compared, "not_compared": unmatched}
+    switched = undeclared_switches_off(e, live_raw)
+    out += switched[: max(0, max_fields - len(out))]
+    return out, {"declared": compared + len(unmatched), "compared": compared, "not_compared": unmatched,
+                 "undeclared_switches_off": len(switched)}
 
 
 def diff_configs(expected: dict, live: dict, max_fields: int = 20) -> list[dict]:

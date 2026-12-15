@@ -289,6 +289,13 @@ def _resolve_refs(stack: str, st: ExpectedState, physical: dict[str, dict]) -> N
         if not key.startswith(f"{stack}/") or not isinstance(r.config, dict):
             continue
         for prop, v in r.config.items():
+            if isinstance(v, list) and v and all(isinstance(x, dict) and len(x) == 1 for x in v):
+                # Roles: [!Ref A, !Ref B] (an IAM policy's principals): every item
+                # has to resolve, or none is kept.
+                got = [_ref_target(x, phys) for x in v]
+                if all(got):
+                    r.refs[prop] = got
+                continue
             if not (isinstance(v, dict) and len(v) == 1):
                 continue
             (fn, arg), = v.items()
@@ -301,6 +308,21 @@ def _resolve_refs(stack: str, st: ExpectedState, physical: dict[str, dict]) -> N
                 p = phys.get(target, "")
                 if p and ((attr == "Arn" and p.startswith("arn:")) or attr.endswith(("Id", "Name"))):
                     r.refs[prop] = p
+
+
+def _ref_target(v: dict, phys: dict[str, str]) -> str:
+    """The deployed id a single ``Ref`` (or ``GetAtt x.Arn/...Id/...Name``) names, or ""."""
+    (fn, arg), = v.items()
+    if fn == "Ref" and isinstance(arg, str):
+        return phys.get(arg, "")
+    if fn == "Fn::GetAtt":
+        target, _, attr = (arg.partition(".") if isinstance(arg, str)
+                           else (str(arg[0]), ".", str(arg[1])) if isinstance(arg, list) and len(arg) == 2
+                           else ("", "", ""))
+        p = phys.get(target, "")
+        if p and ((attr == "Arn" and p.startswith("arn:")) or attr.endswith(("Id", "Name"))):
+            return p
+    return ""
 
 
 class CloudFormationAdapter(IaCAdapter):

@@ -91,6 +91,55 @@ class TestScorer:
                                      "confidence": "HIGH"}, {}, _peers(f))
         assert r["verdict"] == "FAIL" and "false_alarm" in r["classes"] and "overconfident" in r["classes"]
 
+    # A healthy app passes only on a "nothing to blame" answer that blames nothing anyway.
+    @pytest.mark.parametrize("rc", [
+        ("No change found: the IaC matches its previous version and the live config matches the IaC, "
+         "so this isn't a configuration change."),
+        "No fault found: every hop on the request path is working.",
+        "No changed value takes away anything the request path needs, so the changes found don't explain it.",
+        "",
+    ])
+    def test_control_passes_on_each_engines_no_fault_answer(self, rc):
+        f = BY_ID["p00"]
+        r = score.score_one(f.data, {"root_cause": rc, "confidence": "LOW"}, {}, _peers(f))
+        assert r["verdict"] == "PASS" and r["classes"] == [] and r["set"] == "control"
+
+    def test_control_low_confidence_cause_is_a_false_alarm(self):
+        f = BY_ID["p00"]
+        r = score.score_one(f.data, {"root_cause": "The most likely cause: the validate Lambda times out.",
+                                     "confidence": "LOW"}, {}, _peers(f))
+        assert r["verdict"] == "FAIL" and "false_alarm" in r["classes"] and "overconfident" not in r["classes"]
+
+    @pytest.mark.parametrize("res,why", [
+        ({"root_cause": "No fault found. The likely cause of the slow uploads is the queue backlog."}, "blames"),
+        ({"root_cause": "No fault found.", "iac_fix": {"diff": "--- a/x\n+++ b/x\n-a\n+b"}}, "IaC edit"),
+        ({"root_cause": "No fault found.", "remediation_steps": ["aws events enable-rule --name x"]}, "direct AWS"),
+    ])
+    def test_control_with_a_false_lead_fails(self, res, why):
+        f = BY_ID["p00"]
+        r = score.score_one(f.data, {"confidence": "LOW", **res}, {}, _peers(f))
+        assert r["verdict"] == "FAIL" and "false_lead" in r["classes"]
+        assert any(why in x for x in r["false_leads"])
+
+    def test_control_ruling_things_out_is_fine(self):
+        f = BY_ID["p00"]
+        r = score.score_one(f.data, {"root_cause": "No fault found. The memory change is harmless and not the cause.",
+                                     "confidence": "LOW"}, {}, _peers(f))
+        assert r["verdict"] == "PASS"
+
+    def test_control_naming_a_catalog_fault_is_a_false_lead(self):
+        f = BY_ID["p00"]
+        peer = next(x for x in _peers(f) if x["id"] != "p00" and x["ground_truth"].get("faults"))
+        named = peer["ground_truth"]["root_cause"].split(".")[0] + "."
+        r = score.score_one(f.data, {"root_cause": "No fault found. " + named, "confidence": "LOW"}, {}, _peers(f))
+        assert r["verdict"] == "FAIL" and ("false_lead" in r["classes"] or "false_alarm" in r["classes"])
+
+    @pytest.mark.parametrize("seen,want", [(True, "outage"), (False, "drift_only"), (None, "unknown")])
+    def test_each_run_is_put_in_a_set(self, seen, want):
+        f = BY_ID["o06"]
+        r = score.score_one(f.data, _perfect(f), {"symptom_seen": seen}, _peers(f))
+        assert r["set"] == want and r["verdict"] == "PASS"
+
     def test_red_herring(self):
         f = BY_ID["w04"]
         res = {"root_cause": "The tasks run out of memory after the CPU and memory change.", "confidence": "MEDIUM"}
@@ -174,7 +223,7 @@ class TestAggregate:
             f = BY_ID[fid]
             for i, v in enumerate(verdicts, 1):
                 res = _perfect(f) if v == "PASS" else {"root_cause": "unknown", "confidence": "LOW"}
-                row = score.score_one(f.data, res, {"mode": "replay", "run": i}, _peers(f))
+                row = score.score_one(f.data, res, {"mode": "replay", "run": i, "symptom_seen": True}, _peers(f))
                 assert row["verdict"] == v
                 rows.append(row)
         agg = score.aggregate(rows)
@@ -185,6 +234,30 @@ class TestAggregate:
         assert agg["all"]["spread_across_repeats"] == [pytest.approx(1 / 3, abs=1e-3), pytest.approx(2 / 3, abs=1e-3)]
         assert "wrong_cause" in agg["failure_classes"]
         assert "| Held-out app |" in score.report_md(rows, agg)
+
+    def test_only_faults_whose_problem_showed_are_the_headline(self):
+        rows = []
+        for fid, seen in (("o06", True), ("w02", False), ("p03", None), ("p00", True)):
+            f = BY_ID[fid]
+            rows.append(score.score_one(f.data, _perfect(f), {"symptom_seen": seen}, _peers(f)))
+        agg = score.aggregate(rows)
+        assert agg["all"]["faults"] == 1 and agg["all"]["pass_rate"] == 1.0
+        assert {s: agg["by_set"][s]["faults"] for s in score.SETS} == \
+            {"outage": 1, "drift_only": 1, "control": 1, "unknown": 1}
+        assert agg["tune"]["faults"] + agg["holdout"]["faults"] == 1
+        md = score.report_md(rows, agg)
+        assert "| Outage (problem showed) | 1 (1 runs)" in md and "| Drift only (problem never showed) | 1" in md
+
+    def test_replays_take_the_set_from_the_live_recording(self, tmp_path):
+        import json as _json
+        d = tmp_path / "runs" / "w02"
+        (d / "replay" / "1").mkdir(parents=True)
+        f = BY_ID["w02"]
+        (d / "live.meta.json").write_text(_json.dumps({"baseline_healthy": True, "symptom_seen": False}))
+        (d / "replay" / "1" / "result.json").write_text(_json.dumps(_perfect(f)))
+        rows = score.collect(tmp_path / "runs")
+        assert [r["set"] for r in rows] == ["drift_only"]
+        assert score.aggregate(rows)["all"]["faults"] == 0
 
 
 class TestLeakGuard:
@@ -456,7 +529,7 @@ class TestInvalidBaseline:
             f = BY_ID[fid]
             (d / "live.json").write_text(_json.dumps(_perfect(f)))
             (d / "live.meta.json").write_text(_json.dumps({"prefix": f"cctl-ev-{fid}-ab12", "baseline_healthy": healthy,
-                                                         "wall_seconds": 200}))
+                                                         "wall_seconds": 200, "symptom_seen": True}))
         return runs
 
     def test_collect_marks_invalid_and_aggregate_leaves_it_out(self, tmp_path):
@@ -584,3 +657,25 @@ class TestFixCheckTerraform:
         seen, meta = self._run(tmp_path, monkeypatch, {"PATH": "/usr/bin:/bin"})
         assert seen == "UNSET"
         assert meta["fix_check_terraform"] is None
+
+
+class TestEnginesTable:
+    def test_scores_every_engine_by_set(self, tmp_path):
+        import json as _json
+
+        import evalset
+        runs = tmp_path / "runs"
+        for fid, seen in (("o06", True), ("w02", False), ("p00", True)):
+            d = runs / fid
+            d.mkdir(parents=True)
+            f = BY_ID[fid]
+            (d / "live.meta.json").write_text(_json.dumps({"baseline_healthy": True, "symptom_seen": seen}))
+            (d / "combined.json").write_text(_json.dumps(_perfect(f)))
+            (d / "live.json").write_text(_json.dumps({"root_cause": "The most likely cause: a timeout.",
+                                                      "confidence": "LOW"}))
+        md, data = evalset.engines_table(runs, [BY_ID[x] for x in ("o06", "w02", "p00")])
+        t = data["tally"]
+        assert t["outage"]["combined"] == {"pass": 1, "n": 1} and t["outage"]["old agent"] == {"pass": 0, "n": 1}
+        assert t["drift_only"]["combined"]["n"] == 1 and t["control"]["old agent"] == {"pass": 0, "n": 1}
+        assert "trace" not in t["outage"]
+        assert "| outage | 0/1 | - | 1/1 |" in md

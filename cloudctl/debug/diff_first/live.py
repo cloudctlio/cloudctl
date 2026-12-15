@@ -264,6 +264,8 @@ class AwsLive:
             if r.type == "AWS::IAM::RolePolicy":
                 pol, _, role = _cc_identifier(r).partition("|")
                 return self._c("iam").get_role_policy(RoleName=role, PolicyName=pol)
+            if r.type == "AWS::IAM::Policy":
+                return iam_policy_read(self._c("iam"), r)
             if r.type in ("AWS::CloudWatch::Alarm", "AWS::CloudWatch::CompositeAlarm"):
                 name = _cc_identifier(r)
                 resp = self._c("cloudwatch").describe_metric_alarms(AlarmNames=[name]) \
@@ -436,6 +438,64 @@ class AwsLive:
         except Exception:  # noqa: BLE001
             pass
         return out
+
+
+_IAM_INLINE = (("Roles", "get_role_policy", "RoleName"), ("Users", "get_user_policy", "UserName"),
+               ("Groups", "get_group_policy", "GroupName"))
+
+
+def _principal_names(r: Resource, prop: str) -> list[str]:
+    """The role/user/group names an AWS::IAM::Policy is attached to: references
+    the loader resolved (``refs``), else plain names in the config."""
+    got = (getattr(r, "refs", None) or {}).get(prop)
+    if isinstance(got, list):
+        vals = got
+    else:
+        raw = get_field(r.config or {}, prop)
+        vals = raw if isinstance(raw, list) else [raw] if raw else []
+    out = []
+    for v in vals:
+        if isinstance(v, str) and v:
+            out.append(v.rsplit("/", 1)[-1])      # an ARN -> its name
+    return out
+
+
+def iam_policy_read(iam: Any, r: Resource) -> dict | None:
+    """An AWS::IAM::Policy is an inline policy put on each of its roles, users
+    and groups. Cloud Control can't read the type, so read the inline policy on
+    each principal: the live config lists the principals that still have it.
+    Gone from every principal -> NOT_FOUND; principals unknown -> None."""
+    from botocore.exceptions import ClientError
+    name = get_field(r.config or {}, "PolicyName", "policy_name")
+    if not isinstance(name, str) or not name:
+        return None
+    out: dict = {"PolicyName": name}
+    asked = found = False
+    doc = None
+    for prop, call, arg in _IAM_INLINE:
+        names = _principal_names(r, prop)
+        if not names:
+            continue
+        asked = True
+        have = []
+        for n in names:
+            try:
+                resp = getattr(iam, call)(**{arg: n, "PolicyName": name})
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code", "") in ("NoSuchEntity", "NoSuchEntityException"):
+                    continue
+                raise
+            have.append(n)
+            doc = doc or resp.get("PolicyDocument")
+            found = True
+        out[prop] = have
+    if not asked:
+        return None
+    if not found:
+        return NOT_FOUND
+    if doc is not None:
+        out["PolicyDocument"] = doc
+    return out
 
 
 def cloudtrail_row(e: dict) -> dict:
