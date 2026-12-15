@@ -274,6 +274,32 @@ def run_cctl(cmd: list[str], env: dict, logp: Path, timeout_s: int) -> dict:
             "fix_check_terraform": env.get("CLOUDCTL_TERRAFORM_BIN")}
 
 
+def run_solver(prefix: str, d: Path) -> dict:
+    """The solver spike (feat/solver-spike at SOLVER_ROOT), frozen at SOLVER_FROZEN if set."""
+    root = os.environ.get("SOLVER_ROOT")
+    if not root:
+        raise RuntimeError("--with-solver needs SOLVER_ROOT (a checkout of feat/solver-spike)")
+    commit = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", root, "status", "--porcelain", "--", "cloudctl/solver", "e2e/solver_spike"],
+                           capture_output=True, text=True).stdout.strip()
+    frozen = os.environ.get("SOLVER_FROZEN", "")
+    py = os.environ.get("SOLVER_PYTHON") or cctl_python()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLOUDCTL_")}
+    env.update(PYTHONPATH=root, AWS_REGION=REGION, PYTHONIOENCODING="utf-8")
+    cmd = [py, str(Path(root) / "e2e" / "solver_spike" / "live_solve.py"), "--prefix", prefix, "--region", REGION,
+           "--out", str((d / "solver.json").resolve())]
+    t0 = time.time()
+    with open(d / "solver.log", "w", encoding="utf-8") as fh:
+        try:
+            code = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+                                  timeout=900, cwd=root).returncode
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+    return {"wall_seconds": round(time.time() - t0, 1), "exit_code": code, "commit": commit,
+            "dirty": bool(dirty), "frozen": frozen,
+            "frozen_ok": bool(frozen) and commit.startswith(frozen) and not dirty, "finished_at": now_iso()}
+
+
 # ── per-fault state ───────────────────────────────────────────────────────────
 
 def fdir(fid: str) -> Path:
@@ -536,6 +562,13 @@ def record_one(f: catalog.Fault, a) -> None:
                                         cenv, d / "combined.log", min(a.cctl_timeout, 900))
             log(f"{f.id}: combined engine finished in {meta['combined']['wall_seconds']} s "
                 f"(exit {meta['combined']['exit_code']})")
+        if getattr(a, "with_solver", False):
+            # Same head start as the agent; reads AWS and CloudWatch only. It gets the app's
+            # name prefix and nothing else: no symptom, no IaC, no history.
+            log(f"{f.id}: running the solver (log {d.name}/solver.log)")
+            meta["solver"] = run_solver(prefix, d)
+            log(f"{f.id}: solver finished in {meta['solver']['wall_seconds']} s (exit {meta['solver']['exit_code']}, "
+                f"commit {meta['solver']['commit'][:7]}{'' if meta['solver']['frozen_ok'] else ' NOT the frozen one'})")
         log(f"{f.id}: running cctl (log {d.name}/live.log)")
         meta.update(run_cctl(cctl_cmd(f.symptom, iac, d / "live.json"), env, d / "live.log", a.cctl_timeout))
         if getattr(a, "with_trace", False):
@@ -1341,6 +1374,9 @@ def main() -> int:
                     help="record: also run the trace engine (--engine trace) on the same incident, before today's agent")
     ap.add_argument("--with-combined", action="store_true",
                     help="record: also run the combined engine (--engine combined) before and after today's agent")
+    ap.add_argument("--with-solver", action="store_true",
+                    help="record: also run the solver spike (SOLVER_ROOT: a checkout of feat/solver-spike) "
+                         "before today's agent; read-only, no model calls")
     ap.add_argument("--no-sweep", action="store_true")
     ap.add_argument("--no-guard", action="store_true", help="replay: don't block live AWS reads")
     ap.add_argument("--no-terraform", action="store_true", help="validate: skip terraform validate/fmt")
